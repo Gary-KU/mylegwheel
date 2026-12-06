@@ -120,7 +120,7 @@ int main(int argc,char **argv) {
  puts("PASS: actual2V CAN, J^T ratio/polarity both directions, isolation, neutral rejection, 2s/wrap timeout, neutral crossing keeps direction, start/run speed/pose/feedback/CH5/TX/timing stops and2s record");
 }
 '''
-sources=['App/Protocol/Src/robot_motion_command.c','App/Tasks/Src/wheel_leg_task.c', 'App/Tasks/Src/wheel_leg_observer.c','App/Services/Src/motor_command.c',
+sources=['App/Protocol/Src/robot_motion_command.c','App/Tasks/Src/wheel_leg_task.c','App/Tasks/Src/wheel_leg_actuator.c','App/Tasks/Src/wheel_leg_balance.c','App/Tasks/Src/wheel_leg_dual_hold.c','App/Tasks/Src/wheel_leg_bench.c', 'App/Tasks/Src/wheel_leg_observer.c','App/Services/Src/motor_command.c',
     'App/Services/Src/lqr_startup_record.c','tests/support/wheel_leg/Src/wheel_leg_control.c',
     'Control/WheelLeg/Src/lqr_k.c','Control/WheelLeg/Src/leg_pos.c','tests/support/wheel_leg/Src/leg_trajectory.c']
 with tempfile.TemporaryDirectory(prefix='leg_voltage_probe_') as directory:

@@ -318,7 +318,7 @@ with tempfile.TemporaryDirectory(prefix='native_support_release_') as directory:
     for name in ('main.h', 'FreeRTOS.h', 'task.h', 'bsp_fdcan.h'):
         (work / name).write_text('#include "runtime.h"\n')
     (work / 'test.c').write_text(prefix + fixture)
-    sources = ['App/Tasks/Src/wheel_leg_task.c', 'App/Tasks/Src/wheel_leg_observer.c',
+    sources = ['App/Tasks/Src/wheel_leg_task.c','App/Tasks/Src/wheel_leg_actuator.c','App/Tasks/Src/wheel_leg_balance.c','App/Tasks/Src/wheel_leg_dual_hold.c','App/Tasks/Src/wheel_leg_bench.c', 'App/Tasks/Src/wheel_leg_observer.c',
                'App/Services/Src/motor_foc.c', 'App/Services/Src/motor_command.c',
                'BSP/Peripherals/Src/bsp_fdcan_deadline.c', 'App/Protocol/Src/robot_motion_command.c',
                'tests/support/wheel_leg/Src/wheel_leg_control.c', 'Control/WheelLeg/Src/lqr_k.c',

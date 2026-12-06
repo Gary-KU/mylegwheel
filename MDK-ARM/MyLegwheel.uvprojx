@@ -337,7 +337,7 @@
             <v6Rtti>0</v6Rtti>
             <VariousControls>
               <MiscControls></MiscControls>
-              <Define>USE_PWR_LDO_SUPPLY,USE_HAL_DRIVER,STM32H723xx,ARM_MATH_CM7,__FPU_PRESENT=1U,ARM_MATH_MATRIX_CHECK,ARM_MATH_ROUNDING,MYLEGWHEEL_A1_CURRENT=1</Define>
+              <Define>USE_PWR_LDO_SUPPLY,USE_HAL_DRIVER,STM32H723xx,ARM_MATH_CM7,__FPU_PRESENT=1U,ARM_MATH_MATRIX_CHECK,ARM_MATH_ROUNDING,MYLEGWHEEL_A1_CURRENT=1,MOTOR_FOC_GROUP_CURRENT=1,BOARD_FEEDBACK_BUZZER_ENABLED=1</Define>
               <Undefine></Undefine>
               <IncludePath>../Core/Inc;../App/Tasks/Inc;../App/Services/Inc;../App/Protocol/Inc;../BSP/Peripherals/Inc;../BSP/BMI088/Inc;../BSP/DWT/Inc;../Algorithms/Attitude/Inc;../Algorithms/PID/Inc;../Control/WheelLeg/Inc;../Drivers/STM32H7xx_HAL_Driver/Inc;../Drivers/STM32H7xx_HAL_Driver/Inc/Legacy;../Drivers/CMSIS/Device/ST/STM32H7xx/Include;../Drivers/CMSIS/Include;../USB_DEVICE/App;../USB_DEVICE/Target;../Middlewares/ST/STM32_USB_Device_Library/Core/Inc;../Middlewares/ST/STM32_USB_Device_Library/Class/CDC/Inc;../Middlewares/Third_Party/FreeRTOS/Source/include;../Middlewares/Third_Party/FreeRTOS/Source/portable/GCC/ARM_CM4F</IncludePath>
             </VariousControls>
@@ -427,6 +427,46 @@
               <FileName>wheel_leg_task.c</FileName>
               <FileType>1</FileType>
               <FilePath>../App/Tasks/Src/wheel_leg_task.c</FilePath>
+            </File>
+            <File>
+              <FileName>wheel_leg_actuator.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../App/Tasks/Src/wheel_leg_actuator.c</FilePath>
+            </File>
+            <File>
+              <FileName>wheel_leg_balance.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../App/Tasks/Src/wheel_leg_balance.c</FilePath>
+            </File>
+            <File>
+              <FileName>wheel_leg_dual_hold.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../App/Tasks/Src/wheel_leg_dual_hold.c</FilePath>
+            </File>
+            <File>
+              <FileName>wheel_leg_bench.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../App/Tasks/Src/wheel_leg_bench.c</FilePath>
+            </File>
+            <File>
+              <FileName>wheel_leg_internal.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>../App/Tasks/Inc/wheel_leg_internal.h</FilePath>
+            </File>
+            <File>
+              <FileName>robot_hardware_config.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>../App/Tasks/Inc/robot_hardware_config.h</FilePath>
+            </File>
+            <File>
+              <FileName>leg_control_config.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>../App/Tasks/Inc/leg_control_config.h</FilePath>
+            </File>
+            <File>
+              <FileName>balance_control_config.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>../App/Tasks/Inc/balance_control_config.h</FilePath>
             </File>
             <File>
               <FileName>wheel_leg_task.h</FileName>

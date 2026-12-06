@@ -72,6 +72,9 @@ def plant(parameters, length, tau=.020, wheel_drag=0, hip_stiffness=0, hip_dampi
 FIXTURE = r'''
 #include "balance_equilibrium.h"
 #include "plant.h"
+#ifdef BALANCE_MOTION_REFERENCE_ENABLE
+#include "balance_motion_reference.h"
+#endif
 #ifndef MODEL_REMOTE_JOINT_IQ_LIMIT_A
 #define MODEL_REMOTE_JOINT_IQ_LIMIT_A 2.0f
 #endif
@@ -308,10 +311,20 @@ int main(int argc,char **argv) {
  unsigned governor_enabled=0,governor_violations=0,brake_releases=0;
  double brake_goal_max_drift=0,min_release_dwell_s=1e9,max_true_speed_on_release=0;
  unsigned unclipped_reference_checks=0,unclipped_reference_violations=0;
+ unsigned reference_path_enabled=0,reference_step_violations=0,goal_approach_violations=0;
+ unsigned reference_checks_by_phase[3]={0};
+ unsigned tracking_window_checks=0,tracking_window_violations=0;
+ double max_window_carry=0,max_step_after_window_carry=0;
+ double max_reference_step=0,max_goal_approach_error=0,tail_reference_to_goal=0;
  double max_abs_reference_input_error=0,max_true_parking_error=0;
 #ifdef BALANCE_MOTION_REFERENCE_ENABLE
  unsigned previous_motion_phase=g_balance_motion_reference.phase;
  double frozen_brake_goal=0,observed_quiet_s=0;
+ double previous_goal=g_balance.parking_target_m;
+#ifdef BALANCE_NATIVE_SERVO_ENABLE
+ double previous_reference_x=g_balance.reference[2],previous_observed_x=g_balance.state[2];
+ double previous_reference_v=g_balance.reference[3];
+#endif
  governor_enabled=g_balance_motion_reference.enable;
 #endif
  puts("TRACE,time_s,true_x_m,true_v_m_s,observed_x_m,observed_v_m_s,body_pitch_deg,reference_v_m_s,parking_goal_m,reference_x_m,T_nm,Tp_nm,bias_phi_rad,bias_gate,locked,governor_phase,governor_quiet_s");
@@ -328,12 +341,6 @@ int main(int argc,char **argv) {
   assert(fabs(g_balance.state[0]-z[0])<3e-6 && fabs(g_balance.state[4]-z[4])<3e-6);
   assert(fabs(g_balance.state[1]-(z[6]-z[5]))<3e-5 && fabs(g_balance.state[3]-z[7])<1e-6);
   if(!g_robot_control.enable || g_balance.status!=1 || g_dual_hold.status!=1){completed=0;termination_reason=2;break;}
-#if defined(BALANCE_NATIVE_SERVO_ENABLE) && defined(BALANCE_MOTION_REFERENCE_ENABLE)
-  if(g_balance_servo.enable && g_balance_motion_reference.enable && g_balance_motion_reference.phase!=1) {
-   ++unclipped_reference_checks;
-   if(fabs(g_balance.reference[2]-g_balance.parking_target_m)>1e-6)++unclipped_reference_violations;
-  }
-#endif
   max_abs_reference_input_error=fmax(max_abs_reference_input_error,fabs(g_balance.state[2]-g_balance.reference[2]));
   max_true_parking_error=fmax(max_true_parking_error,fabs(g_balance.parking_error_m));
 #ifdef BALANCE_MOTION_REFERENCE_ENABLE
@@ -341,21 +348,73 @@ int main(int argc,char **argv) {
   if(governor_enabled) {
    unsigned phase=g_balance_motion_reference.phase;
    double speed=g_balance.state[3],refspeed=g_balance.reference[3];
-   if(phase==2 && previous_motion_phase!=2) {
-    frozen_brake_goal=g_balance_motion_reference.goal_m;observed_quiet_s=0;
+   if(phase==BALANCE_MOTION_BRAKING && previous_motion_phase!=BALANCE_MOTION_BRAKING) {
+    /* Include the entry tick: changing the destination on entry is also a recapture. */
+    frozen_brake_goal=previous_goal;observed_quiet_s=0;
    }
-   if(phase==2 || previous_motion_phase==2) {
-    double drift=fabs(g_balance_motion_reference.goal_m-frozen_brake_goal);
+   if(phase==BALANCE_MOTION_BRAKING || previous_motion_phase==BALANCE_MOTION_BRAKING) {
+    double drift=fmax(fabs(g_balance_motion_reference.goal_m-frozen_brake_goal),
+                      fabs(g_balance.parking_target_m-frozen_brake_goal));
     brake_goal_max_drift=fmax(brake_goal_max_drift,drift);
     if(drift>1e-6)++governor_violations;
     if(fabs(refspeed)<=1e-6 && fabs(speed)<=BALANCE_MOTION_STOP_SPEED_M_S)observed_quiet_s+=.005;
     else observed_quiet_s=0;
    }
-   if(previous_motion_phase==2 && phase!=2) {
+   if(previous_motion_phase==BALANCE_MOTION_BRAKING && phase!=BALANCE_MOTION_BRAKING) {
     ++brake_releases;min_release_dwell_s=fmin(min_release_dwell_s,observed_quiet_s);
     max_true_speed_on_release=fmax(max_true_speed_on_release,fabs(z[3]));
     if(observed_quiet_s+1e-6<BALANCE_MOTION_STOP_DWELL_S || fabs(refspeed)>1e-6)++governor_violations;
    }
+   if(phase==BALANCE_MOTION_PARKED && fabs(g_balance.parking_target_m-previous_goal)>1e-6)
+    ++governor_violations;
+#ifdef BALANCE_NATIVE_SERVO_ENABLE
+   if(g_balance_servo.enable) {
+    reference_path_enabled=1;
+    const double dt=.005,tolerance=1e-6;
+    const double goal=g_balance.parking_target_m,reference_x=g_balance.reference[2];
+    const double dx=reference_x-previous_reference_x,distance=goal-previous_reference_x;
+    const double observed_x=g_balance.state[2],window=ROBOT_MOTION_TRACK_WINDOW_M;
+    double carry=0;
+    /* Only established tracking can carry the reference with a moving window.
+     * Neither the brake-release tick nor the first tracking update from rest earns carry. */
+    if(phase==BALANCE_MOTION_TRACKING && previous_motion_phase==BALANCE_MOTION_TRACKING &&
+       previous_reference_v!=0.0) {
+     const double travel=observed_x-previous_observed_x;
+     const double excess=fmax(0.0,fabs(previous_reference_x-observed_x)-window);
+     if(travel*(observed_x-previous_reference_x)>0.0)
+      carry=fmin(fabs(travel),excess);
+     if(fabs(previous_reference_x-previous_observed_x)<=window+tolerance) {
+      ++tracking_window_checks;
+      if(fabs(reference_x-observed_x)>window+tolerance)++tracking_window_violations;
+     }
+    }
+    const double step_limit=ROBOT_MOTION_DEFAULT_FORWARD_M_S*dt+carry;
+    /* The tracking goal is inside the current window, so both the edge carry
+     * and normal approach are directed toward it. No movement is due after arrival. */
+    const double expected_dx=copysign(fmin(fabs(distance),step_limit),distance);
+    const double approach_error=fabs(dx-expected_dx);
+    if(phase<=BALANCE_MOTION_BRAKING)++reference_checks_by_phase[phase];
+    else ++governor_violations;
+    if(fabs(g_balance.parking_error_m-(g_balance.state[2]-goal))>tolerance)
+     ++governor_violations;
+    max_reference_step=fmax(max_reference_step,fabs(dx));
+    max_window_carry=fmax(max_window_carry,carry);
+    max_step_after_window_carry=fmax(max_step_after_window_carry,fabs(dx)-carry);
+    if(!isfinite(dx) || fabs(dx)>step_limit+tolerance)
+     ++reference_step_violations;
+    max_goal_approach_error=fmax(max_goal_approach_error,approach_error);
+    if(!isfinite(distance) || !isfinite(approach_error) || approach_error>tolerance)
+     ++goal_approach_violations;
+    if(time>=18) {
+     const double error=fabs(reference_x-goal);
+     tail_reference_to_goal=fmax(tail_reference_to_goal,error);
+     ++unclipped_reference_checks;
+     if(phase!=BALANCE_MOTION_PARKED || error>tolerance)++unclipped_reference_violations;
+    }
+    previous_reference_x=reference_x;previous_observed_x=observed_x;previous_reference_v=refspeed;
+   }
+#endif
+   previous_goal=g_balance.parking_target_m;
    previous_motion_phase=phase;
   }
 #endif
@@ -394,8 +453,14 @@ int main(int argc,char **argv) {
  double forward_mean=drive_count?sign*drive_sum/drive_count:0,reverse_mean=reverse_hold_count?reverse_hold_sum/reverse_hold_count:0;
  unsigned motion_response_ok=scenario==0 || scenario==3 ||
   (forward_mean>=.2 && (scenario!=2 || (reverse_mean>=.2 && reverse_peak<=.55)));
- unsigned pass=parking_success && motion_response_ok && !governor_violations && !unclipped_reference_violations;
- printf("RESULT,{\"completed\":%u,\"duration_s\":%.8g,\"pass\":%u,\"max_abs_true_speed_m_s\":%.9g,\"max_abs_body_pitch_deg\":%.9g,\"last2s_max_abs_speed_m_s\":%.9g,\"last2s_max_abs_parking_error_m\":%.9g,\"last2s_max_abs_body_pitch_deg\":%.9g,\"last2s_goal_span_m\":%.9g,\"last_drive_mean_speed_m_s\":%.9g,\"last_drive_peak_error_m_s\":%.9g,\"reverse_peak_speed_m_s\":%.9g,\"absolute_travel_m\":%.9g,\"initial_goal_m\":%.9g,\"last_goal_m\":%.9g,\"locked_ticks\":%u,\"saturated_ticks\":%u,\"backend_current_clips\":%u,\"slew_limited_substeps\":%u,\"output_calls\":%u,\"last_fault_reason\":%u,\"bias_samples\":%u,\"bias_applied_phi_rad\":%.9g,\"max_abs_wheel_iq_a\":%.9g,\"max_abs_joint_iq_a\":%.9g,\"governor_enabled\":%u,\"governor_violations\":%u,\"brake_releases\":%u,\"min_release_dwell_s\":%.9g,\"brake_goal_max_drift_m\":%.9g,\"max_true_speed_on_brake_release_m_s\":%.9g,\"warmup_bias_samples\":0,\"warmup_servo_integral_m_s\":%.9g,\"parking_success\":%u,\"motion_response_ok\":%u,\"reverse_hold_mean_signed_speed_m_s\":%.9g,\"neutral_first_half_second_settling_time_s\":%.9g,\"neutral_forward_coast_m\":%.9g,\"neutral_peak_parking_error_m\":%.9g,\"unclipped_reference_checks\":%u,\"unclipped_reference_violations\":%u,\"max_abs_reference_input_error_m\":%.9g,\"max_abs_true_parking_error_m\":%.9g,\"termination_reason\":%u,\"max_joint_angle_step_rad\":%.9g,\"geometry_self_test_max_joint_step_rad\":%.9g}\n",
+ unsigned reference_coverage_ok=!reference_path_enabled ||
+  (reference_checks_by_phase[0]>0 && ((scenario!=1 && scenario!=2) ||
+   (reference_checks_by_phase[1]>0 && reference_checks_by_phase[2]>0)));
+ unsigned physical_pass=parking_success && motion_response_ok;
+ unsigned reference_contract_pass=reference_coverage_ok && !reference_step_violations &&
+  !goal_approach_violations && !tracking_window_violations && !unclipped_reference_violations;
+ unsigned pass=physical_pass && !governor_violations && reference_contract_pass;
+ printf("RESULT,{\"completed\":%u,\"duration_s\":%.8g,\"pass\":%u,\"max_abs_true_speed_m_s\":%.9g,\"max_abs_body_pitch_deg\":%.9g,\"last2s_max_abs_speed_m_s\":%.9g,\"last2s_max_abs_parking_error_m\":%.9g,\"last2s_max_abs_body_pitch_deg\":%.9g,\"last2s_goal_span_m\":%.9g,\"last_drive_mean_speed_m_s\":%.9g,\"last_drive_peak_error_m_s\":%.9g,\"reverse_peak_speed_m_s\":%.9g,\"absolute_travel_m\":%.9g,\"initial_goal_m\":%.9g,\"last_goal_m\":%.9g,\"locked_ticks\":%u,\"saturated_ticks\":%u,\"backend_current_clips\":%u,\"slew_limited_substeps\":%u,\"output_calls\":%u,\"last_fault_reason\":%u,\"bias_samples\":%u,\"bias_applied_phi_rad\":%.9g,\"max_abs_wheel_iq_a\":%.9g,\"max_abs_joint_iq_a\":%.9g,\"governor_enabled\":%u,\"governor_violations\":%u,\"brake_releases\":%u,\"min_release_dwell_s\":%.9g,\"brake_goal_max_drift_m\":%.9g,\"max_true_speed_on_brake_release_m_s\":%.9g,\"warmup_bias_samples\":0,\"warmup_servo_integral_m_s\":%.9g,\"parking_success\":%u,\"motion_response_ok\":%u,\"reverse_hold_mean_signed_speed_m_s\":%.9g,\"neutral_first_half_second_settling_time_s\":%.9g,\"neutral_forward_coast_m\":%.9g,\"neutral_peak_parking_error_m\":%.9g,\"unclipped_reference_checks\":%u,\"unclipped_reference_violations\":%u,\"max_abs_reference_input_error_m\":%.9g,\"max_abs_true_parking_error_m\":%.9g,\"termination_reason\":%u,\"max_joint_angle_step_rad\":%.9g,\"geometry_self_test_max_joint_step_rad\":%.9g,",
   completed,completed_ticks*.005,pass,max_speed,max_pitch,tail_v,tail_err,tail_pitch,goal_span,
   drive_count?drive_sum/drive_count:0,drive_peak_error,reverse_peak,return_travel,parking_goal,
   g_balance.parking_target_m,locked_count,saturations,current_clips,slew_limited,output_count,
@@ -405,6 +470,18 @@ int main(int argc,char **argv) {
   parking_success,motion_response_ok,reverse_mean,neutral_settling_time,neutral_coast,neutral_peak_error,
   unclipped_reference_checks,unclipped_reference_violations,max_abs_reference_input_error,max_true_parking_error,termination_reason,
   max_joint_step,geometry_self_test_max_joint_step);
+ printf("\"physical_pass\":%u,\"reference_path_enabled\":%u,\"reference_contract_pass\":%u,"
+        "\"reference_coverage_ok\":%u,\"reference_checks_by_phase\":{\"parked\":%u,\"tracking\":%u,\"braking\":%u},"
+        "\"max_reference_step_m\":%.9g,\"reference_step_violations\":%u,"
+        "\"max_window_carry_m\":%.9g,\"max_step_after_window_carry_m\":%.9g,"
+        "\"tracking_window_checks\":%u,\"tracking_window_violations\":%u,"
+        "\"max_goal_approach_error_m\":%.9g,\"goal_approach_violations\":%u,"
+        "\"last2s_max_reference_to_goal_m\":%.9g}\n",
+        physical_pass,reference_path_enabled,reference_contract_pass,reference_coverage_ok,
+        reference_checks_by_phase[0],reference_checks_by_phase[1],reference_checks_by_phase[2],
+        max_reference_step,reference_step_violations,max_window_carry,max_step_after_window_carry,
+        tracking_window_checks,tracking_window_violations,max_goal_approach_error,goal_approach_violations,
+        tail_reference_to_goal);
  return 0;
 }
 '''
@@ -467,13 +544,13 @@ def main():
         if args.extended_offsets:
             for offset in (-.005,-.003,.003,.005):
                 variants.append(dict(name=f'offset_{offset:+g}', offset_m=offset, trim_deg=-4, wheel_gain=1, joint_gain=1))
-    sources = ['App/Protocol/Src/robot_motion_command.c', 'App/Tasks/Src/wheel_leg_task.c',
+    sources = ['App/Protocol/Src/robot_motion_command.c', 'App/Tasks/Src/wheel_leg_task.c','App/Tasks/Src/wheel_leg_actuator.c','App/Tasks/Src/wheel_leg_balance.c','App/Tasks/Src/wheel_leg_dual_hold.c','App/Tasks/Src/wheel_leg_bench.c',
                'App/Tasks/Src/wheel_leg_observer.c', 'tests/support/wheel_leg/Src/wheel_leg_control.c',
                'Control/WheelLeg/Src/lqr_k.c', 'Control/WheelLeg/Src/leg_pos.c',
                'tests/support/wheel_leg/Src/leg_trajectory.c']
     include_folders = ('App/Tasks/Inc', 'App/Services/Inc', 'App/Protocol/Inc', 'Control/WheelLeg/Inc', 'tests/support/wheel_leg/Inc')
     source_paths = ['tests/verify_native_parking_closed_loop.py', 'tests/verify_wheel_leg_control.py',
-                    'App/Protocol/Src/robot_motion_command.c', 'App/Tasks/Src/wheel_leg_task.c',
+                    'App/Protocol/Src/robot_motion_command.c', 'App/Tasks/Src/wheel_leg_task.c','App/Tasks/Src/wheel_leg_actuator.c','App/Tasks/Src/wheel_leg_balance.c','App/Tasks/Src/wheel_leg_dual_hold.c','App/Tasks/Src/wheel_leg_bench.c',
                     'App/Tasks/Src/wheel_leg_observer.c', 'Control/WheelLeg/Src/lqr_k.c',
                     'Control/WheelLeg/Src/leg_pos.c', 'App/Tasks/Inc/wheel_leg_config.h', 'App/Tasks/Inc/wheel_leg_task.h',
                     'App/Services/Inc/motor_foc_config.h', 'models/lqr/lqr_model_metadata.json']
@@ -546,6 +623,8 @@ def main():
                         rows = [line for line in run.stdout.splitlines() if line.startswith('RESULT,')]
                         assert len(rows) == 1, run.stdout[-2000:]
                         result = json.loads(rows[0][7:])
+                        if not result['reference_path_enabled']:
+                            result['reference_contract_pass'] = None
                         result['termination_reason_name'] = ('completed','plant_state_or_geometry_domain_exceeded',
                                                              'production_controller_stopped','plant_inverse_kinematics_domain_exceeded')[result['termination_reason']]
                         trace = [[float(v) for v in line.split(',')[1:]] for line in run.stdout.splitlines()
@@ -578,14 +657,25 @@ def main():
                               'reverse_peak_max_m_s':.55, 'neutral_settling_definition':'First continuous0.5s interval after neutral with true|v|<.02 and |parking error|<.03; retained terminal windows must also pass.',
                               'governor_zero_speed_dwell_s':governor_parameters.get('BALANCE_MOTION_STOP_DWELL_S'),
                               'frozen_brake_goal_tolerance_m':1e-6,
-                              'unclipped_servo_parking_reference_tolerance_m':1e-6},
+                              'reference_step_limit':'Maximum forward speed times 5ms, plus an allowance only when a tracking update moves the 5cm window past the previous reference',
+                              'tracking_window_carry':'Only continuing TRACKING from nonzero reference speed may use the lesser of same-direction wheel travel and distance outside the current window. A previously in-window reference stays inside on these ticks. Entry, brake release and restart from zero have no carry.',
+                              'active_position_reference':'Move the lesser of the remaining distance to the current goal and the per-tick limit toward the goal. Hold once reached, including while braking.',
+                              'path_tolerance_m':1e-6,
+                              'unclipped_servo_parking_reference_tolerance_m':1e-6,
+                              'unclipped_reference_window':'Each tick of the last 2s must be PARKED with active reference at the fixed goal'},
                   trace_columns=['time_s','true_x_m','true_v_m_s','observed_x_m','observed_v_m_s','body_pitch_deg',
                                  'reference_v_m_s','parking_goal_m','reference_x_m','T_nm','Tp_nm','bias_phi_rad','bias_gate','locked',
                                  'governor_phase','governor_quiet_s'],
+                  physical_passed=sum(r['physical_pass'] for r in results),
+                  reference_contract_applicable=sum(r['reference_path_enabled'] for r in results),
+                  reference_contract_passed=sum(bool(r['reference_contract_pass']) for r in results),
                   passed=sum(r['pass'] for r in results), count=len(results), cases=results)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2, allow_nan=False)+'\n', encoding='utf-8')
-    print(json.dumps({'passed':report['passed'], 'count':report['count'], 'report':str(args.output),
+    print(json.dumps({'physical_passed':report['physical_passed'],
+                      'reference_contract_passed':report['reference_contract_passed'],
+                      'reference_contract_applicable':report['reference_contract_applicable'],
+                      'passed':report['passed'], 'count':report['count'], 'report':str(args.output),
                       'cases':[{k:v for k,v in r.items() if k!='trace'} for r in results]}, indent=2))
     if args.require_pass:
         assert report['passed'] == report['count'], f"{report['count']-report['passed']} closed-loop cases failed; inspect {args.output}"

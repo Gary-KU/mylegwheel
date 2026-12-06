@@ -24,8 +24,8 @@ static void pages_except(unsigned target,unsigned missing_kind) {
  for(unsigned id=1;id<=8;++id)if(MOTOR_FOC_NODE_MASK&(1U<<(id-1))) {
   uint8_t status[8]={0xa1,0,0x3e,0,0,0,0,0};
   uint8_t diagnostic[8]={0xa1,0,0,0,0,0,0,0};
-  if(id!=target || missing_kind!=0)assert(MotorFoc_OnFrame(0x180+id,status,now));
-  if(id!=target || missing_kind!=1)assert(MotorFoc_OnFrame(0x280+id,diagnostic,now));
+  if(id!=target || missing_kind==1)assert(MotorFoc_OnFrame(0x180+id,status,now));
+  if(id!=target || missing_kind==0)assert(MotorFoc_OnFrame(0x280+id,diagnostic,now));
  }
 }
 static MotorFeedbackHealth read_health(unsigned id,unsigned required) {
@@ -38,17 +38,18 @@ static MotorFeedbackHealth read_health(unsigned id,unsigned required) {
 }
 static void aged_page(unsigned id,unsigned kind,unsigned wrap) {
  setup(5,6,wrap);unsigned start=base;
- for(unsigned dt=5;dt<=40;dt+=5) {
+ unsigned limit=kind==0?40U:50U;
+ for(unsigned dt=5;dt<=limit;dt+=5) {
   now=start+dt;pages_except(id,kind);
-  fast_all_except(dt==40?id:0);observe();
+  fast_all_except(dt==limit?id:0);observe();
  }
  assert(observation.feedback_detail==WHEEL_LEG_FEEDBACK_OK);
- assert(!read_health(id,0).reject_mask); /* Exactly40ms is still legal. */
- now=start+41;pages_except(id,kind);fast_all_except(id);observe();
+ assert(!read_health(id,0).reject_mask); /* The exact age limit is still legal. */
+ now=start+limit+1;pages_except(id,kind);fast_all_except(id);observe();
  unsigned expected=kind==0?MOTOR_FEEDBACK_REJECT_STATUS_STALE:MOTOR_FEEDBACK_REJECT_DIAGNOSTIC_STALE;
  MotorFeedbackHealth h=read_health(id,expected);
  assert(h.reject_mask==expected && h.fast_age_ms==6);
- assert((kind==0?h.status_age_ms:h.diagnostic_age_ms)==41);
+ assert((kind==0?h.status_age_ms:h.diagnostic_age_ms)==limit+1);
  assert(observation.feedback_detail==WHEEL_LEG_FEEDBACK_MOTOR && observation.feedback_motor_id==id);
  assert(!g_motor_foc_feedback_failure.valid); /* Passive observation never latches. */
  WheelLegDebug failed=observation;
@@ -60,12 +61,26 @@ static void aged_page(unsigned id,unsigned kind,unsigned wrap) {
  assert(saved.valid && saved.schema_version==1 && saved.controller_tick_ms==failed.tick_ms);
  assert(saved.feedback_detail==WHEEL_LEG_FEEDBACK_MOTOR && saved.observer_age_ms==6);
  assert(saved.sample.motor_id==id && saved.sample.reject_mask==expected);
- assert(saved.sample.sample_tick_ms==start+41 && saved.sample.fast_age_ms==6);
- assert((kind==0?saved.sample.status_age_ms:saved.sample.diagnostic_age_ms)==41);
+ assert(saved.sample.sample_tick_ms==start+limit+1 && saved.sample.fast_age_ms==6);
+ assert((kind==0?saved.sample.status_age_ms:saved.sample.diagnostic_age_ms)==limit+1);
  assert(saved.sample.status_count && saved.sample.diagnostic_count && saved.sample.fast_count);
  MotorFoc_StopAll();observe();WheelLeg_LatchFeedbackFailure(&observation);
  assert(!memcmp(&saved,(const void*)&g_motor_foc_feedback_failure,sizeof(saved)));
  if(wrap)assert(now<start);
+}
+static void right_rear_diagnostic_gap(void) {
+ /* Exact receive ages captured when the 2103 controller rejected node 6. */
+ setup(5,6,0);
+ for(unsigned dt=5;dt<=30;dt+=5) {
+  now=base+dt;pages_except(6,1);fast_all_except(0);observe();
+ }
+ now=base+32;pages_except(6,1);
+ now=base+37;pages_except(6,2);fast_all_except(0);observe();
+ now=base+42;pages_except(6,2);fast_all_except(6);observe();
+ MotorFeedbackHealth h=read_health(6,0);
+ assert(h.diagnostic_age_ms==42 && h.status_age_ms==10 && h.fast_age_ms==5);
+ assert(!h.reject_mask && observation.feedback_detail==WHEEL_LEG_FEEDBACK_OK);
+ assert(observation.leg_valid[1] && !g_motor_foc_feedback_failure.valid);
 }
 static void failure_bits(void) {
  MotorFeedbackHealth h;
@@ -106,14 +121,14 @@ static void qualification_equivalence(void) {
   volatile MotorFocNode *n=&g_motor_foc.node[4];
   volatile MotorFocCalibration *c=&g_motor_foc.calibration[4];
   n->status_count=(bits&1)?0:1;n->diagnostic_count=(bits&2)?0:1;n->fast_count=(bits&4)?0:1;
-  n->status_ms=now-((bits&8)?41:40);n->diagnostic_ms=now-((bits&16)?41:40);
+  n->status_ms=now-((bits&8)?41:40);n->diagnostic_ms=now-((bits&16)?51:50);
   n->fast_ms=now-((bits&32)?11:10);n->epoch=g_motor_foc.transport_epoch+!!(bits&64);
   n->flags=(bits&128)?0x36:0x3e;n->faults=!!(bits&256);n->board_faults=!!(bits&512);
   n->diagnostic_flags=(bits&1024)?0x23:0x40;n->fast_valid=!(bits&2048);n->fast_speed_clipped=!!(bits&4096);
   c->angle_anchor_confirmed=!(bits&8192);c->joint_timing_confirmed=!(bits&16384);
   if(bits&32768)c->angle_anchor_rad+=.001f;
   unsigned expected=n->epoch==g_motor_foc.transport_epoch && n->status_count &&
-   (uint32_t)(now-n->status_ms)<=40U && n->diagnostic_count && (uint32_t)(now-n->diagnostic_ms)<=40U &&
+   (uint32_t)(now-n->status_ms)<=40U && n->diagnostic_count && (uint32_t)(now-n->diagnostic_ms)<=50U &&
    (n->flags&8U) && !n->faults && !n->board_faults && !(n->diagnostic_flags&0x23U) &&
    n->fast_valid && !n->fast_speed_clipped && n->fast_count && (uint32_t)(now-n->fast_ms)<=10U &&
    c->angle_anchor_confirmed && c->joint_timing_confirmed && !(bits&32768);
@@ -151,11 +166,12 @@ int main(void) {
  for(unsigned i=0;i<8;++i)individual_slew[i]=1;
  const unsigned ids[6]={1,2,3,5,6,7};
  for(unsigned i=0;i<6;++i)for(unsigned kind=0;kind<2;++kind)aged_page(ids[i],kind,0);
- aged_page(5,0,1);failure_bits();qualification_equivalence();lifecycle();
- puts("PASS: real A1 pages -> observer fault attribution for all six IDs; STATUS/DIAG40 accepted and41 rejected with FAST6; UINT32 wrap");
+ aged_page(5,0,1);aged_page(6,1,1);right_rear_diagnostic_gap();
+ failure_bits();qualification_equivalence();lifecycle();
+ puts("PASS: real A1 pages, node 6 DIAG age 42ms replay, STATUS 40/41ms, DIAG 50/51ms and UINT32 wrap");
  puts("PASS: original health survives RX recovery/STOP, passive observation never latches, first fault retained, failed restart retains, accepted run and Init clear");
  puts("PASS: sensor/fault/board/DIAG flags, bad/invalid/clipped/stale/missing FAST, epochs, anchor/timing/configuration and old-observation mismatch");
- puts("PASS:4096 combinations match the independent original online predicate including40/41ms,10/11ms, missing counts, configuration and unsigned wrap");
+ puts("PASS:4096 combinations match independent 40/50/10ms thresholds, missing counts, configuration and unsigned wrap");
  return 0;
 }
 '''
@@ -184,7 +200,7 @@ def main():
         task_prefix=task_prefix.replace('uint32_t WheelLeg_CanCommunicationStopped(void) {return 1U;}','')
         task_prefix=task_prefix.replace('volatile WheelLegDebug g_wheel_leg;','')
         task_prefix=task_prefix.replace('volatile float g_wheel_leg_reference[2][6];','')
-        task_prefix+='\n#include "'+(ROOT/'App/Tasks/Src/wheel_leg_task.c').as_posix()+'"\n'
+        task_prefix+='\n#include "'+(ROOT/'App/Tasks/Src/wheel_leg_task.c','App/Tasks/Src/wheel_leg_actuator.c','App/Tasks/Src/wheel_leg_balance.c','App/Tasks/Src/wheel_leg_dual_hold.c','App/Tasks/Src/wheel_leg_bench.c').as_posix()+'"\n'
         task_prefix+=r'''
 volatile LqrRecordDebug g_lqr_record;
 uint8_t SBUS_GetSticks(SbusSticks *out) {memset(out,0,sizeof(*out));return 0;}

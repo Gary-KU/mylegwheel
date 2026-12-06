@@ -262,7 +262,7 @@ int main(void){
  puts("PASS: neutral yaw rejection, gyro noise filter, matched/nonzero speed equilibrium, reverse correction, saturation/stall antiwindup, recovery, normal-turn learning, excessive-yaw freeze and OFF reset");
 }
 '''
-sources=['App/Protocol/Src/robot_motion_command.c','App/Tasks/Src/wheel_leg_task.c', 'App/Tasks/Src/wheel_leg_observer.c',
+sources=['App/Protocol/Src/robot_motion_command.c','App/Tasks/Src/wheel_leg_task.c','App/Tasks/Src/wheel_leg_actuator.c','App/Tasks/Src/wheel_leg_balance.c','App/Tasks/Src/wheel_leg_dual_hold.c','App/Tasks/Src/wheel_leg_bench.c', 'App/Tasks/Src/wheel_leg_observer.c',
  'App/Services/Src/motor_command.c','App/Services/Src/lqr_startup_record.c',
  'tests/support/wheel_leg/Src/wheel_leg_control.c','Control/WheelLeg/Src/lqr_k.c',
  'Control/WheelLeg/Src/leg_pos.c','tests/support/wheel_leg/Src/leg_trajectory.c']

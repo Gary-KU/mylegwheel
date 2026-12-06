@@ -114,7 +114,7 @@ int main(void) {
  puts("PASS: single-leg PD polarity, damping, owner isolation, 600mV/50mNm caps, 3s timeout, pose/speed/feedback/SBUS/TX/timing stops and remote rearm");
 }
 '''
-sources = ['App/Protocol/Src/robot_motion_command.c','App/Tasks/Src/wheel_leg_task.c', 'App/Tasks/Src/wheel_leg_observer.c', 'App/Services/Src/motor_command.c',
+sources = ['App/Protocol/Src/robot_motion_command.c','App/Tasks/Src/wheel_leg_task.c','App/Tasks/Src/wheel_leg_actuator.c','App/Tasks/Src/wheel_leg_balance.c','App/Tasks/Src/wheel_leg_dual_hold.c','App/Tasks/Src/wheel_leg_bench.c', 'App/Tasks/Src/wheel_leg_observer.c', 'App/Services/Src/motor_command.c',
            'tests/support/wheel_leg/Src/wheel_leg_control.c', 'Control/WheelLeg/Src/lqr_k.c',
            'Control/WheelLeg/Src/leg_pos.c', 'tests/support/wheel_leg/Src/leg_trajectory.c']
 with tempfile.TemporaryDirectory(prefix='leg_pd_') as directory:

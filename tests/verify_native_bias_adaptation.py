@@ -53,18 +53,19 @@ static void pose(void) {
 static void output_matches_reference(void) {
  assert(g_balance.status==1 && g_robot_control.enable);
  float length=g_balance.leg_length_m,phi=g_balance.reference[4];
- float b=g_balance_bias.applied_offset_m;
+ float b=BALANCE_NATIVE_COM_OFFSET_M+g_balance_bias.applied_offset_m;
  double m=LQR_BODY_MASS_PER_SIDE_KG,ml=LQR_LEG_MASS_PER_SIDE_KG;
  double h=LQR_BODY_COM_HEIGHT_M,g=LQR_GRAVITY_M_S2;
  double theta=m*(h*phi-b)/((m+ml/2)*length);
  double tp=-m*g*(h*phi-b);
  assert(fabs(g_balance_equilibrium_theta_rad-theta)<1e-7);
  assert(fabs(g_balance_equilibrium_tp_nm-tp)<1e-7);
- assert(fabsf(b-LQR_BODY_COM_HEIGHT_M*g_balance_bias.applied_phi_rad)<1e-9f);
+ assert(fabsf(g_balance_bias.applied_offset_m-LQR_BODY_COM_HEIGHT_M*g_balance_bias.applied_phi_rad)<1e-9f);
  float gain[12];lqr_k(length,gain);
- double request[2]={0,tp};
+ double request[2]={0,0};
  for(unsigned i=0;i<6;++i)for(unsigned row=0;row<2;++row)
   request[row]-=gain[2*i+row]*(g_balance.state[i]-g_balance.reference[i]);
+ request[1]=g_balance.leg_scale*request[1]+tp;
  for(unsigned row=0;row<2;++row)
   assert(fabs(g_balance.torque_nm[row]-request[row])<1e-6);
 }
@@ -82,9 +83,10 @@ static void configure(unsigned application_enable) {
  for(unsigned i=0;i<8;++i)motors[i].online=motors[i].joint_calibrated=1;
  imu=(ImuSample){0};imu_ok=1;imu.attitude_deg[BODY_PITCH_AXIS]=.5f/BODY_PITCH_DIRECTION;
  pose();velocity(0);measured_available=1;
- /* Specify a positive0.8mm effective offset at the prescribed fixed phi. */
+ /* Specify a positive 0.8 mm residual atop the configured forward COM. */
  float phi=-.5f*.017453292519943295f;
- prescribed_tp=LQR_BODY_MASS_PER_SIDE_KG*LQR_GRAVITY_M_S2*(.0008f-LQR_BODY_COM_HEIGHT_M*phi);
+ prescribed_tp=LQR_BODY_MASS_PER_SIDE_KG*LQR_GRAVITY_M_S2*
+  (BALANCE_NATIVE_COM_OFFSET_M+.0008f-LQR_BODY_COM_HEIGHT_M*phi);
  g_robot_control.remote_enable=1;remote_ok=remote_fresh=1;
  motion_sticks=(SbusSticks){.valid=1,.calibrated=1};
  g_dual_hold.target_m=.10f;g_balance.pitch_trim_deg=.5f;
@@ -99,7 +101,13 @@ static void arm_until_balanced(void) {
   step();assert(g_robot_control.enable);output_matches_reference();
   /* An explicit OFF reset clears the private estimate immediately; its
    * sample-count debug mirror is republished by this first active update. */
-  if(n==0)retained_samples=g_balance_bias.samples;
+  if(n==0) {
+   retained_samples=g_balance_bias.samples;
+   assert(g_robot_control.startup_phase==ROBOT_STARTUP_PREPARE);
+   assert(g_balance.reference[4]==0);
+   assert(fabsf(g_balance_equilibrium_tp_nm-
+       LQR_BODY_MASS_PER_SIDE_KG*LQR_GRAVITY_M_S2*BALANCE_NATIVE_COM_OFFSET_M)<1e-7f);
+  }
   if(g_robot_control.startup_phase==ROBOT_STARTUP_PREPARE)saw_prepare=1;
   if(g_robot_control.startup_phase==ROBOT_STARTUP_RAMP)saw_ramp=1;
   if(g_robot_control.startup_phase!=ROBOT_STARTUP_BALANCE) {
@@ -218,7 +226,7 @@ int main(void) {
   * the physical sensor fixture to the controller's own requested torque. */
  disarm(0);g_balance_bias.enable=0;
  prescribed_tp=LQR_BODY_MASS_PER_SIDE_KG*LQR_GRAVITY_M_S2*
-  (-.0008f+LQR_BODY_COM_HEIGHT_M*.5f*.017453292519943295f);
+  (BALANCE_NATIVE_COM_OFFSET_M-.0008f+LQR_BODY_COM_HEIGHT_M*.5f*.017453292519943295f);
  arm_until_balanced();
  for(unsigned n=0;n<3000;++n){step();output_matches_reference();}
  assert(g_balance_bias.estimated_offset_m<-.0007f && g_balance_bias.applied_phi_rad==0);
@@ -253,7 +261,7 @@ with tempfile.TemporaryDirectory(prefix='native_bias_adaptation_') as directory:
     motor_object = work / 'motor_command.o'
     subprocess.run(command + ['-DMotorCommand_MeasuredTorqueNm=UnusedLegacyMeasuredTorqueNm', '-c',
                              str(ROOT / 'App/Services/Src/motor_command.c'), '-o', str(motor_object)], check=True)
-    sources = ['App/Protocol/Src/robot_motion_command.c', 'App/Tasks/Src/wheel_leg_task.c',
+    sources = ['App/Protocol/Src/robot_motion_command.c', 'App/Tasks/Src/wheel_leg_task.c','App/Tasks/Src/wheel_leg_actuator.c','App/Tasks/Src/wheel_leg_balance.c','App/Tasks/Src/wheel_leg_dual_hold.c','App/Tasks/Src/wheel_leg_bench.c',
                'App/Tasks/Src/wheel_leg_observer.c', 'tests/support/wheel_leg/Src/wheel_leg_control.c',
                'Control/WheelLeg/Src/lqr_k.c', 'Control/WheelLeg/Src/leg_pos.c',
                'tests/support/wheel_leg/Src/leg_trajectory.c']

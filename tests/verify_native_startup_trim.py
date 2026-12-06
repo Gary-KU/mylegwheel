@@ -58,7 +58,7 @@ int main(void) {
 #else
   (void)previous_trim;
   assert(g_robot_control.startup_phase==ROBOT_STARTUP_PREPARE);
-  assert(!g_balance_servo.active && g_balance_servo.blend==0);
+  assert(!g_balance_servo.learning && g_balance_servo.integral_m_s==0);
 #endif
  }
 #if EXPECT_TRIM_DEFER
@@ -115,7 +115,7 @@ NEW='''    /* Qualify the initial pose at zero manual trim. Moving the equilibri
         BALANCE_PITCH_TRIM_RATE_DEG_S*state->period_ms*.001f);'''
 
 def main():
-    source_path=ROOT/'App/Tasks/Src/wheel_leg_task.c'
+    source_path=ROOT/'App/Tasks/Src/wheel_leg_task.c','App/Tasks/Src/wheel_leg_actuator.c','App/Tasks/Src/wheel_leg_balance.c','App/Tasks/Src/wheel_leg_dual_hold.c','App/Tasks/Src/wheel_leg_bench.c'
     task=source_path.read_text(encoding='utf-8');assert task.count(NEW)==1
     outputs=[]
     with tempfile.TemporaryDirectory(prefix='startup_trim_') as folder:
@@ -127,6 +127,7 @@ def main():
             tested=work/f'task_{fixed}.c';tested.write_text(task if fixed else task.replace(NEW,OLD))
             cmd=['gcc','-std=c99','-O2','-Wall','-Wextra','-Werror','-Wno-unused-function',
                  '-DROBOT_NATIVE_LQR=1','-DROBOT_LEGS_ONLY_CALIBRATION=0','-DMOTOR_COMMAND_TX_ENABLED=1',
+                 '-DBALANCE_NATIVE_COM_OFFSET_M=0.0f',
                  f'-DEXPECT_TRIM_DEFER={fixed}','-I',str(work)]
             for name in ('App/Tasks/Inc','App/Services/Inc','App/Protocol/Inc','Control/WheelLeg/Inc','tests/support/wheel_leg/Inc'):cmd+=['-I',str(ROOT/name)]
             sources=['App/Protocol/Src/robot_motion_command.c','App/Tasks/Src/wheel_leg_observer.c','App/Services/Src/motor_command.c',

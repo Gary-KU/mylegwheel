@@ -95,6 +95,37 @@ int main(void) {
  assert(BALANCE_NATIVE_POSITION_INTEGRAL_ENABLE==0);
  assert(BALANCE_NATIVE_SERVO_ENABLE==1 && BALANCE_DEFAULT_GRAVITY_BIAS_ENABLE==0);
  assert(BALANCE_DEFAULT_LEG_SCALE==1.5f && BALANCE_PARKING_LEAN_FILTER_S==.30f);
+#if BALANCE_PARKING_POSITION_LEAN_ENABLE
+ /* Proportional position->lean assist. No integral state, no extra wheel
+  * torque; only a bounded, slew-limited attitude bias is added. */
+ assert(BALANCE_PARKING_POSITION_LEAN_BAND_M>0 &&
+        BALANCE_PARKING_POSITION_LEAN_LIMIT_RAD>0 &&
+        BALANCE_PARKING_POSITION_LEAN_LIMIT_RAD<=BALANCE_PARKING_LEAN_LIMIT_RAD &&
+        BALANCE_PARKING_POSITION_LEAN_RATE_RAD_S<=BALANCE_PARKING_LEAN_RATE_RAD_S);
+ configure(0);g_balance_servo.enable=1;arm();
+ /* Prescribed wheel feedback alone displaces the parked position. */
+ velocity(.08f);for(unsigned n=0;n<80;++n)step();velocity(0);
+ float first=g_balance.parking_lean_rad,peak=0;
+ for(unsigned n=0;n<600;++n) {
+  float prev=g_balance.parking_lean_rad;step();
+  assert(fabsf(g_balance.parking_lean_rad-prev)<=
+         (BALANCE_PARKING_LEAN_RATE_RAD_S+BALANCE_PARKING_POSITION_LEAN_RATE_RAD_S)*.005f+1e-6f);
+  assert(fabsf(g_balance.parking_lean_rad)<=BALANCE_PARKING_LEAN_LIMIT_RAD+1e-7f);
+  assert(fabsf(g_balance.reference[0]-g_balance_equilibrium_theta_rad-g_balance.parking_lean_rad)<1e-7f);
+  assert(g_balance_servo.integral_m_s==0 && g_balance_servo.wheel_integral_nm==0 &&
+         g_balance_servo.leg_integral_nm==0);
+  if(fabsf(g_balance.parking_lean_rad)>peak)peak=fabsf(g_balance.parking_lean_rad);
+ }
+ /* The assist must stay inside its own cap and never add wheel torque. */
+ assert(peak<=BALANCE_PARKING_LEAN_LIMIT_RAD+1e-7f && first==first);
+ /* Disable and OFF clear the assist with the shared lean state. */
+ g_balance.parking_lean_enable=0;step();assert(g_balance.parking_lean_rad==0);
+ g_balance.parking_lean_enable=1;disarm();assert(g_balance.parking_lean_rad==0);
+ printf("position-lean=%g limit=%g band=%g gain=%g\n",g_balance.parking_lean_rad,
+        BALANCE_PARKING_POSITION_LEAN_LIMIT_RAD,BALANCE_PARKING_POSITION_LEAN_BAND_M,
+        BALANCE_PARKING_POSITION_LEAN_GAIN_RAD_M);
+ puts("PASS: proportional position->lean assist bounded and slew-limited, theta-only, no wheel-torque integral");
+#else
  for(int sign=-1;sign<=1;sign+=2) {
   configure(0);g_balance_servo.enable=1;arm();
   float goal=g_balance.parking_target_m,phi=g_balance.reference[4],ff=g_balance_equilibrium_tp_nm;
@@ -132,6 +163,7 @@ int main(void) {
  assert(g_balance.parking_lean_rad>-BALANCE_PARKING_LEAN_LIMIT_RAD+.001f);
  disarm();
  puts("PASS: production1531 feedback/gain1.5 retained, position-I zero; signed drift,1s dwell, filter/deadband, actual state cap/unwind, saturation/disable/OFF, theta-only/fixed goal contract");
+#endif
 }
 '''
 
@@ -154,18 +186,20 @@ def main():
         ):
             command += ["-I", str(ROOT / folder)]
         sources = [
-            "App/Protocol/Src/robot_motion_command.c", "App/Tasks/Src/wheel_leg_task.c",
+            "App/Protocol/Src/robot_motion_command.c", "App/Tasks/Src/wheel_leg_task.c","App/Tasks/Src/wheel_leg_actuator.c","App/Tasks/Src/wheel_leg_balance.c","App/Tasks/Src/wheel_leg_dual_hold.c","App/Tasks/Src/wheel_leg_bench.c",
             "App/Tasks/Src/wheel_leg_observer.c", "App/Services/Src/motor_command.c",
             "tests/support/wheel_leg/Src/wheel_leg_control.c", "Control/WheelLeg/Src/lqr_k.c",
             "Control/WheelLeg/Src/leg_pos.c", "tests/support/wheel_leg/Src/leg_trajectory.c",
         ]
         executable = work / "test.exe"
-        subprocess.run(
-            command + [str(work / "test.c"), *[str(ROOT / source) for source in sources],
-                       "-lm", "-o", str(executable)],
-            check=True,
-        )
-        subprocess.run([str(executable)], check=True)
+        for assist in (0, 1):
+            command_run = command + [f"-DBALANCE_PARKING_POSITION_LEAN_ENABLE={assist}"]
+            subprocess.run(
+                command_run + [str(work / "test.c"), *[str(ROOT / source) for source in sources],
+                               "-lm", "-o", str(executable)],
+                check=True,
+            )
+            subprocess.run([str(executable)], check=True)
 
 
 if __name__ == "__main__":

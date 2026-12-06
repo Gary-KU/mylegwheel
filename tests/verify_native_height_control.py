@@ -24,6 +24,9 @@ fixture = next(ast.literal_eval(node.value) for node in ast.parse(source).body
 fixture = fixture.split("int main(void) {")[0]
 
 checks = r'''
+#include "sbus_calibration_config.h"
+#include "leg_height_control.h"
+
 static void height_zero(void) {
  for(unsigned side=0;side<2;++side)assert(g_leg_height_integral_n[side]==0);
 }
@@ -47,6 +50,139 @@ static float current_cap(unsigned index) {
   MotorCommand_CurrentTorqueLimitNm((uint8_t)g_joint_calibration[index].motor_id)*
   g_joint_calibration[index].ratio);
 }
+
+/* The receiver is stubbed in this task fixture. Pass its measured CH4
+ * travel through the production normalizer and oppose CH3 to catch mix-ups. */
+static void height_stick(uint16_t raw) {
+ const SbusAxisCalibration measured={SBUS_CH4_MEASURED_MIN,SBUS_CH4_MEASURED_CENTER,
+                                     SBUS_CH4_MEASURED_MAX,SBUS_STICK_DEADBAND,1};
+ remote_sample.frame.channel[3]=raw;
+ motion_sticks.raw_ch4=raw;
+ motion_sticks.auxiliary=SBUS_NormalizeAxis(raw,&measured);
+ motion_sticks.height=-motion_sticks.auxiliary;
+}
+static void check_height(float expected) {
+ current_step();running();
+ assert(fabsf(g_dual_hold.target_applied_m-expected)<.000002f);
+ for(unsigned side=0;side<2;++side)
+  assert(fabsf(g_dual_hold.error_m[side]-(expected-g_wheel_leg.leg[side].length))<.000002f);
+}
+static void height_ch5_off(void) {
+ remote_sample.frame.channel[4]=1000;
+ for(unsigned n=0;n<80;++n){current_step();stopped();assert(g_dual_hold.target_applied_m==0);}
+}
+static void height_leg_pose(float left_length,float left_deg,float right_length,float right_deg) {
+ const float length[2]={left_length,right_length};
+ const float angle_deg[2]={left_deg,right_deg};
+ for(unsigned side=0;side<2;++side) {
+  const float angle=angle_deg[side]*.01745329252f;
+  float q[2];
+  assert(leg_inverse(.03f+length[side]*cosf(angle),length[side]*sinf(angle),1.57f,1.57f,q));
+  motors[g_joint_calibration[2*side+1].motor_id-1].joint_angle_rad=q[0];
+  motors[g_joint_calibration[2*side].motor_id-1].joint_angle_rad=q[1];
+ }
+}
+static void remote_height(void) {
+ const float base=.070f;
+ both_pose(base,0);g_dual_hold.target_m=base;
+ g_robot_control.remote_enable=1;remote_ok=remote_fresh=1;
+ motion_sticks=(SbusSticks){.valid=1,.calibrated=1,.raw_ch2=1007};
+ height_stick(1683);height_ch5_off();
+ remote_sample.frame.channel[4]=306;
+ unsigned phases=0;
+ for(unsigned n=0;n<800;++n){check_height(base);phases|=1U<<g_robot_control.startup_phase;}
+ assert((phases&(1U<<ROBOT_STARTUP_PREPARE)) && (phases&(1U<<ROBOT_STARTUP_RAMP)));
+ assert(g_robot_control.startup_phase==ROBOT_STARTUP_BALANCE && g_robot_motion.neutral_ready);
+
+ /* A 195 ms neutral excursion does not arm CH4. The driving axes have
+  * already armed independently despite CH4 being held throughout startup. */
+ height_stick(996);for(unsigned n=0;n<39;++n)check_height(base);
+ height_stick(1683);check_height(base);
+ height_stick(996);for(unsigned n=0;n<40;++n)check_height(base);
+ float expected=base;
+ height_stick(1683);
+ for(unsigned n=0;n<60;++n){expected+=.00005f;check_height(expected);}
+ assert(g_robot_raw_ch4==1683);
+ height_leg_pose(.070f,93.75f,.070f,86.25f);
+ for(unsigned n=0;n<20;++n){expected+=.00003125f;check_height(expected);}
+ height_leg_pose(.070f,94.7f,.070f,85.3f);
+ for(unsigned n=0;n<20;++n){expected+=.0000125f;check_height(expected);}
+ /* Slowing below the interlock needs no stick rearm after recovery. */
+ both_pose(base,0);
+ expected+=.00005f;check_height(expected);
+ /* If neither leg extended, recovery still returns to the baseline. */
+ height_leg_pose(.069f,98.4f,.069f,79.2f);
+ expected-=.00005f;check_height(expected);
+ assert(g_dual_hold.sync_angle_difference_rad>LEG_REMOTE_MAX_ANGLE_SPLIT_RAD);
+ both_pose(base,0);
+ for(unsigned n=0;n<80;++n){expected=fmaxf(base,expected-.00005f);check_height(expected);}
+ height_stick(996);for(unsigned n=0;n<40;++n)check_height(base);
+ height_stick(1683);expected=base;
+ for(unsigned n=0;n<60;++n){expected+=.00005f;check_height(expected);}
+ height_stick(634); /* Halfway from the lower deadband edge (966) to 302. */
+ for(unsigned n=0;n<20;++n){expected-=.000025f;check_height(expected);}
+ height_stick(1026);for(unsigned n=0;n<80;++n)check_height(expected); /* +30 deadband */
+ height_stick(1683);
+ for(unsigned n=0;n<1180;++n){expected=fminf(.125f,expected+.00005f);check_height(expected);}
+ assert(g_dual_hold.target_applied_m==.125f);
+ /* A reached extension stays fixed through the split and neutral hold. */
+ height_stick(996);height_leg_pose(.125f,98.4f,.125f,79.2f);
+ for(unsigned n=0;n<80;++n)check_height(expected);
+ both_pose(.125f,0);
+ for(unsigned n=0;n<50;++n)check_height(expected);
+ height_stick(1683);for(unsigned n=0;n<20;++n)check_height(expected);
+ /* If only part of the extension is reached, hold the shorter leg's
+  * length plus the existing deadband. The captured target must not ratchet. */
+ height_leg_pose(.109f,98.4f,.099f,79.2f);
+ const float retained=.100f;
+ for(unsigned n=0;n<540;++n){expected=fmaxf(retained,expected-.00005f);check_height(expected);}
+ height_leg_pose(.115f,98.4f,.105f,79.2f);
+ for(unsigned n=0;n<60;++n)check_height(retained);
+ both_pose(retained,0);
+ for(unsigned n=0;n<80;++n)check_height(retained);
+ height_stick(996);for(unsigned n=0;n<40;++n)check_height(retained);
+ height_stick(302);
+ for(unsigned n=0;n<1120;++n){expected=fmaxf(.045f,expected-.00005f);check_height(expected);}
+ assert(g_dual_hold.target_applied_m==.045f);
+ height_stick(966);for(unsigned n=0;n<80;++n)check_height(expected);  /* -30 deadband */
+ assert(g_dual_hold.target_m==base);
+ height_ch5_off();
+
+ /* Centering during startup unlocks CH4. Moving the stick before BALANCE
+  * cannot change the target until the first normal-balance tick. */
+ remote_sample.frame.channel[4]=306;height_stick(996);
+ for(unsigned n=0;n<60;++n)check_height(base);
+ assert(g_robot_control.startup_phase!=ROBOT_STARTUP_BALANCE);
+ height_stick(302);
+ for(unsigned n=0;n<750;++n) {
+  current_step();running();
+  if(g_robot_control.startup_phase==ROBOT_STARTUP_BALANCE)break;
+  assert(g_dual_hold.target_applied_m==base);
+ }
+ assert(g_robot_control.startup_phase==ROBOT_STARTUP_BALANCE);
+ expected=base-.00005f;
+ assert(fabsf(g_dual_hold.target_applied_m-expected)<.000002f);
+ for(unsigned n=1;n<50;++n){expected-=.00005f;check_height(expected);}
+ remote_fresh=0;height_stick(996);
+ for(unsigned n=0;n<20;++n)check_height(expected);
+ current_step();stopped();assert(g_dual_hold.target_applied_m==0);
+ remote_fresh=1;
+ for(unsigned n=0;n<80;++n){current_step();stopped();}
+
+ /* Operator-selected Watch heights outside the remote band remain usable. */
+ height_ch5_off();g_dual_hold.target_m=.130f;both_pose(.130f,0);
+ remote_sample.frame.channel[4]=306;height_stick(996);
+ for(unsigned n=0;n<800;++n)check_height(.130f);
+ height_stick(302);for(unsigned n=0;n<80;++n)check_height(.130f);
+ height_ch5_off();g_dual_hold.target_m=base;
+ g_robot_control.remote_enable=0;motion_sticks=(SbusSticks){0};
+ puts("PASS: CH4 startup neutral, BALANCE-only adjustment, directions, 10 mm/s, 45..125 mm bounds, center hold, CH5/loss reset and independent Watch height");
+ puts("PASS: split retains reached height, backs off unreached extension at bounded rate and requires CH4 neutral rearm");
+ assert(fabsf(leg_height_extension_speed(.020f,.006f)-.009f)<1e-7f);
+ assert(leg_height_extension_speed(.020f,-.006f)==.020f);
+ assert(leg_height_extension_speed(-.020f,.006f)==-.020f);
+ puts("PASS: upward ramp keeps 25% below the interlock, recovers when aligned, and synchronizes without stalling the leading leg");
+}
 int main(void) {
  assert(ROBOT_NATIVE_LQR && g_dual_hold.speed_kp==30 && g_dual_hold.speed_ki==80);
  assert(LEG_HEIGHT_INTEGRAL_LIMIT_N==4.5f && LEG_HEIGHT_INTEGRAL_RATE_N_S==3);
@@ -59,6 +195,7 @@ int main(void) {
  }
  for(unsigned n=0;n<80;++n){now+=5;feed_current_nodes();MotorFoc_Service(NULL,0);}
  imu=(ImuSample){0};imu_ok=1;g_robot_control.remote_enable=0;
+ remote_height();
 
  /* The default overlength correction grows only once the actual support
   * ramp reaches its readiness tolerance; each accepted step is <=.015N. */
@@ -178,8 +315,9 @@ with tempfile.TemporaryDirectory(prefix="native_height_control_") as directory:
     for name in ("main.h", "FreeRTOS.h", "task.h", "bsp_fdcan.h"):
         (work / name).write_text('#include "runtime.h"\n', encoding="utf-8")
     (work / "test.c").write_text(scope["prefix"] + fixture + checks, encoding="utf-8")
-    sources = ["App/Tasks/Src/wheel_leg_task.c", "App/Tasks/Src/wheel_leg_observer.c",
+    sources = ["App/Tasks/Src/wheel_leg_task.c","App/Tasks/Src/wheel_leg_actuator.c","App/Tasks/Src/wheel_leg_balance.c","App/Tasks/Src/wheel_leg_dual_hold.c","App/Tasks/Src/wheel_leg_bench.c", "App/Tasks/Src/wheel_leg_observer.c",
                "App/Services/Src/motor_foc.c", "App/Services/Src/motor_command.c",
+               "App/Protocol/Src/sbus_sticks.c",
                "BSP/Peripherals/Src/bsp_fdcan_deadline.c", "App/Protocol/Src/robot_motion_command.c",
                "tests/support/wheel_leg/Src/wheel_leg_control.c", "Control/WheelLeg/Src/lqr_k.c",
                "Control/WheelLeg/Src/leg_pos.c", "tests/support/wheel_leg/Src/leg_trajectory.c"]

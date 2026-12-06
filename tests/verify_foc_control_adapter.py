@@ -70,7 +70,7 @@ static void feed_current_nodes(void) {
  }
 }
 ''' +harness[end:]
-harness+='\n#include "'+(root/'App/Tasks/Src/wheel_leg_task.c').as_posix()+'"\n'
+harness+='\n#include "'+(root/'App/Tasks/Src/wheel_leg_task.c','App/Tasks/Src/wheel_leg_actuator.c','App/Tasks/Src/wheel_leg_balance.c','App/Tasks/Src/wheel_leg_dual_hold.c','App/Tasks/Src/wheel_leg_bench.c').as_posix()+'"\n'
 harness+=r'''
 int main(void) {
  g_balance_bias.enable=0; /* Isolate the Nm/Iq allocation contract. */

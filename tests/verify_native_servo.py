@@ -48,9 +48,13 @@ static void servo_cleared(void) {
  assert(g_balance_servo.wheel_integral_nm==0 && g_balance_servo.leg_integral_nm==0);
  assert(g_balance_servo.parking_blend==0);
 }
-static void checked(void) {
+static void checked_with_blend(unsigned allow_startup_blend) {
  float z_before=g_balance_servo.integral_m_s,blend_before=g_balance_servo.blend;
  float parking_before=g_balance_servo.parking_blend;
+ unsigned had_reference=g_balance.enable && g_balance.status==1U;
+ float previous_x=g_balance.reference[2],previous_v=g_balance.reference[3];
+ float previous_position=g_balance.state[2];
+ unsigned was_tracking=g_balance_motion_reference.phase==BALANCE_MOTION_TRACKING && previous_v!=0;
  step();
  assert(g_robot_control.enable && g_balance.status==1 && g_dual_hold.status==1);
  assert(!g_balance_bias.applied_phi_rad && !g_balance_bias.applied_offset_m);
@@ -61,15 +65,46 @@ static void checked(void) {
  assert(BalanceParking_Gain(g_balance.leg_length_m,parking_K,parking_Ki));
  float parking=g_balance_servo.parking_blend;
  assert(parking>=0 && parking<=1);
- assert(fabsf(parking-parking_before)<=.005f/BALANCE_PARKING_BLEND_S+1e-6f);
+ float parking_time=allow_startup_blend ? BALANCE_STARTUP_ROLLBACK_BLEND_S : BALANCE_PARKING_BLEND_S;
+ assert(fabsf(parking-parking_before)<=.005f/parking_time+1e-6f);
+ unsigned stopped_reference=fabsf(g_balance.reference[3])<=BALANCE_MOTION_REFERENCE_EPSILON_M_S &&
+    (g_balance.position_locked || g_balance_motion_reference.phase==BALANCE_MOTION_BRAKING);
+ if(g_robot_control.startup_phase==ROBOT_STARTUP_BALANCE && g_balance_motion_reference.enable &&
+    stopped_reference) {
+  float near_goal=fmaxf(0,1-fabsf(g_balance.parking_error_m)/BALANCE_PARKING_CROSSING_WINDOW_M);
+  float moving=fminf(1,fabsf(g_balance.motion_speed_error_m_s)/BALANCE_PARKING_CROSSING_FULL_SPEED_M_S);
+  float scale=1-BALANCE_PARKING_CROSSING_RATE_REDUCTION*near_goal*moving;
+  parking_K[6]*=scale;
+  parking_K[7]*=scale;
+ }
+ if(g_robot_control.startup_phase==ROBOT_STARTUP_BALANCE && g_balance_motion_reference.enable &&
+    stopped_reference &&
+    g_robot_motion.command.status==ROBOT_MOTION_TARGET_READY && g_robot_motion.neutral_ready &&
+    fabsf(g_robot_motion.command.requested_forward_m_s)<=BALANCE_MOTION_REFERENCE_EPSILON_M_S &&
+    fabsf(g_robot_motion.command.requested_turn_rad_s)<.02f && fabsf(g_robot_motion.command.turn_rad_s)<.02f) {
+  for(unsigned i=4;i<8;++i)parking_K[i]*=BALANCE_NATIVE_PARKING_TRANSLATION_SCALE;
+  if(g_balance_motion_reference.phase==BALANCE_MOTION_PARKED) {
+   float gap=fabsf(g_balance.state[2]-g_balance.reference[2]);
+   float proximity=fmaxf(0,1-gap/BALANCE_PARKED_SPEED_TAPER_WINDOW_M);
+   float speed=fabsf(g_balance.state[3]);
+   float ratio=(speed-BALANCE_MOTION_STOP_SPEED_M_S)/
+       (BALANCE_PARKED_SPEED_TAPER_FULL_M_S-BALANCE_MOTION_STOP_SPEED_M_S);
+   float scale=1-BALANCE_PARKED_SPEED_TAPER_MAX_REDUCTION*proximity*fminf(1,fmaxf(0,ratio));
+   parking_K[6]*=scale;
+   parking_K[7]*=scale;
+  }
+ }
  for(unsigned i=0;i<12;++i)servo_K[i]+=parking*(parking_K[i]-servo_K[i]);
  for(unsigned row=0;row<2;++row)Ki[row]+=parking*(parking_Ki[row]-Ki[row]);
- float blend=g_balance_servo.active ?
-     fminf(1,blend_before+.005f/BALANCE_SERVO_BLEND_S) : 0;
- assert(fabsf(g_balance_servo.blend-blend)<1e-7f);
+ float blend=g_balance_servo.blend;
+ float normal_blend=fminf(1,blend_before+.005f/BALANCE_SERVO_BLEND_S);
+ float startup_blend=fminf(1,blend_before+.005f/BALANCE_STARTUP_ROLLBACK_BLEND_S);
+ if(!g_balance_servo.active)assert(blend==0);
+ else assert(fabsf(blend-normal_blend)<1e-7f ||
+             (allow_startup_blend && fabsf(blend-startup_blend)<1e-7f));
  if(g_balance_servo.active)
   for(unsigned i=0;i<12;++i)K[i]+=blend*(servo_K[i]-K[i]);
- double expected[2]={0,g_balance_equilibrium_tp_nm};
+ double expected[2]={g_balance.motion_damping_torque_nm,g_balance_equilibrium_tp_nm};
  for(unsigned row=0;row<2;++row) {
   for(unsigned i=0;i<6;++i)expected[row]-=K[2*i+row]*(g_balance.state[i]-g_balance.reference[i]);
   if(g_balance_servo.active)expected[row]-=blend*Ki[row]*z_before;
@@ -91,9 +126,17 @@ static void checked(void) {
               BALANCE_SERVO_INTEGRAL_LIMIT_M_S);
  }
  assert(fabsf(g_balance_servo.integral_m_s-z_next)<1e-7f);
- if(g_balance_motion_reference.phase!=BALANCE_MOTION_TRACKING)
+ if(had_reference) {
+  float travel=was_tracking && g_balance_motion_reference.phase==BALANCE_MOTION_TRACKING ?
+      fabsf(g_balance.state[2]-previous_position) : 0;
+  assert(fabsf(g_balance.reference[2]-previous_x)<=ROBOT_MOTION_DEFAULT_FORWARD_M_S*.005f+travel+1e-6f);
+ }
+ if(had_reference && g_balance_motion_reference.phase==BALANCE_MOTION_PARKED &&
+    previous_x==g_balance.parking_target_m && previous_v==0 && g_balance.reference[3]==0)
   assert(g_balance.reference[2]==g_balance.parking_target_m);
 }
+static void checked(void) {checked_with_blend(0);}
+
 static void ready(void) {
  for(unsigned n=0;n<200;++n)checked();
  assert(g_balance_servo.active && g_balance_servo.learning && g_balance_servo.blend==1);
@@ -330,19 +373,103 @@ int main(void) {
   assert(g_balance_servo.parking_blend==0);
   assert(!g_balance_servo.active && g_balance_servo.integral_m_s==0 && g_balance_servo.blend==0);
  }
- pose(0);velocity(0);unsigned saw_ramp=0,saw_servo=0;
+ pose(0);velocity(0);unsigned saw_ramp=0,saw_prepare_parking=0;
  for(unsigned n=0;n<600;++n) {
   checked();fixed_goal(goal);
+  if(g_robot_control.startup_phase==ROBOT_STARTUP_PREPARE && g_balance_servo.active)
+   saw_prepare_parking=1;
   if(g_robot_control.startup_phase==ROBOT_STARTUP_RAMP) {
    saw_ramp=1;
-   assert(g_balance_servo.parking_blend==0);
-   assert(!g_balance_servo.active && !g_balance_servo.learning && g_balance_servo.integral_m_s==0);
+   assert(g_balance_servo.parking_blend>0);
+   assert(g_balance_servo.active && !g_balance_servo.learning && g_balance_servo.integral_m_s==0);
   }
-  if(g_balance_servo.active)saw_servo=1;
  }
- assert(saw_ramp && saw_servo && g_balance_servo.blend==1);
+ assert(saw_prepare_parking && saw_ramp && g_balance_servo.blend==1);
  disarm();servo_cleared();
- puts("PASS: PREPARE/RAMP keep original feedback and zero I; only established balance blends in servo");
+ puts("PASS: pose-qualified PREPARE blends both parking rows; RAMP retains the blend and zero I");
+
+ setup(1);pose(12);velocity(.12f);
+ for(unsigned n=0;n<16;++n)checked();
+ assert(!g_balance_servo.active && !(g_robot_control.startup_ready_mask&ROBOT_READY_POSE));
+ /* One backward wheel, turning in place and brief rollback cannot latch. */
+ motors[WHEEL_RIGHT_CAN_ID-1].speed_rad_s=0;
+ motors[WHEEL_LEFT_CAN_ID-1].speed_rad_s=.12f/WHEEL_RADIUS_M;
+ for(unsigned n=0;n<16;++n)checked();
+ assert(!g_balance_servo.active);
+ motors[WHEEL_RIGHT_CAN_ID-1].speed_rad_s=.12f/WHEEL_RADIUS_M;
+ for(unsigned n=0;n<16;++n)checked();
+ assert(!g_balance_servo.active);
+ velocity(-.12f);
+ for(unsigned n=0;n<4;++n)checked();
+ assert(!g_balance_servo.active);
+ velocity(0);checked();
+ /* Sustained rollback below the drive-release speed still qualifies. */
+ velocity(-.030f);
+ for(unsigned n=0;n<4;++n) {
+  checked();
+  assert(!g_balance_servo.active);
+ }
+ for(unsigned n=0;n<2 && !g_balance_servo.active;++n)checked_with_blend(1);
+ assert(g_balance_servo.active && g_balance_servo.blend>0 && g_balance_servo.parking_blend>0);
+ assert(!g_balance_servo.learning && g_balance_servo.wheel_integral_nm==0 &&
+        g_robot_control.startup_phase==ROBOT_STARTUP_PREPARE &&
+        !(g_robot_control.startup_ready_mask&ROBOT_READY_POSE));
+ float initial_servo=g_balance_servo.blend,initial_parking=g_balance_servo.parking_blend;
+ velocity(0);checked_with_blend(1);
+ assert(g_balance_servo.active);
+ assert(fabsf(g_balance_servo.blend-initial_servo-.005f/BALANCE_STARTUP_ROLLBACK_BLEND_S)<1e-6f);
+ assert(fabsf(g_balance_servo.parking_blend-initial_parking-.005f/BALANCE_STARTUP_ROLLBACK_BLEND_S)<1e-6f);
+ for(unsigned n=0;n<50;++n)checked_with_blend(1);
+ assert(g_balance_servo.blend==1 && g_balance_servo.parking_blend==1);
+ disarm();servo_cleared();
+ puts("PASS: dual-wheel rollback starts faster paired parking feedback before pose readiness, latched through deceleration");
+
+ setup(1);pose(0);
+ /* Same raw shaft speeds are opposed in the chassis frame. A zero average
+  * must not pass the stop gate while either wheel is still moving. */
+ motors[WHEEL_LEFT_CAN_ID-1].speed_rad_s=.10f/WHEEL_RADIUS_M;
+ motors[WHEEL_RIGHT_CAN_ID-1].speed_rad_s=.10f/WHEEL_RADIUS_M;
+ for(unsigned n=0;n<300;++n)checked();
+ assert(g_robot_control.startup_phase==ROBOT_STARTUP_RAMP && g_robot_control.startup_blend==1);
+ assert(!(g_robot_control.startup_ready_mask&ROBOT_READY_WHEELS_STOPPED));
+ assert(g_balance_servo.parking_blend==1 && !g_balance_servo.learning);
+ velocity(0);
+ for(unsigned n=0;n<12;++n) {
+  checked();
+  assert(g_robot_control.startup_phase==ROBOT_STARTUP_RAMP);
+ }
+ motors[WHEEL_RIGHT_CAN_ID-1].speed_rad_s=.10f/WHEEL_RADIUS_M;
+ checked();
+ assert(!(g_robot_control.startup_ready_mask&ROBOT_READY_WHEELS_STOPPED));
+ velocity(0);
+ for(unsigned n=0;n<19;++n) {
+  checked();
+  assert(g_robot_control.startup_phase==ROBOT_STARTUP_RAMP);
+ }
+ for(unsigned n=0;n<4 && g_robot_control.startup_phase!=ROBOT_STARTUP_BALANCE;++n)checked();
+ assert(g_robot_control.startup_phase==ROBOT_STARTUP_BALANCE);
+ assert(g_robot_control.startup_ready_mask&ROBOT_READY_WHEELS_STOPPED);
+ assert(g_balance_servo.blend==1 && g_balance_servo.parking_blend==1);
+ /* After BALANCE, a rolling wheel must also reset the remote neutral dwell. */
+ for(unsigned n=0;n<24;++n) {
+  checked();
+  assert(g_robot_motion.command.status==ROBOT_MOTION_NOT_READY);
+ }
+ motors[WHEEL_RIGHT_CAN_ID-1].speed_rad_s=.10f/WHEEL_RADIUS_M;
+ for(unsigned n=0;n<50;++n) {
+  checked();
+  assert(g_robot_control.startup_phase==ROBOT_STARTUP_BALANCE);
+  assert(g_robot_motion.command.status==ROBOT_MOTION_NOT_READY);
+ }
+ velocity(0);
+ for(unsigned n=0;n<ROBOT_MOTION_NEUTRAL_MS/5U-1U;++n) {
+  checked();
+  assert(g_robot_motion.command.status==ROBOT_MOTION_NOT_READY);
+ }
+ checked();
+ assert(g_robot_motion.command.status==ROBOT_MOTION_TARGET_READY);
+ disarm();servo_cleared();
+ puts("PASS: both wheels must settle before BALANCE and remain quiet through the actual drive arming dwell");
 
  /* Exercise fail-closed ownership and state validity with an already learned
   * correction; failure must clear both I and pending governor motion. */
@@ -390,7 +517,7 @@ def main():
         ):
             command += ["-I", str(ROOT / folder)]
         sources = [
-            "App/Protocol/Src/robot_motion_command.c", "App/Tasks/Src/wheel_leg_task.c",
+            "App/Protocol/Src/robot_motion_command.c", "App/Tasks/Src/wheel_leg_task.c","App/Tasks/Src/wheel_leg_actuator.c","App/Tasks/Src/wheel_leg_balance.c","App/Tasks/Src/wheel_leg_dual_hold.c","App/Tasks/Src/wheel_leg_bench.c",
             "App/Tasks/Src/wheel_leg_observer.c", "App/Services/Src/motor_command.c",
             "tests/support/wheel_leg/Src/wheel_leg_control.c", "Control/WheelLeg/Src/lqr_k.c",
             "Control/WheelLeg/Src/leg_pos.c", "tests/support/wheel_leg/Src/leg_trajectory.c",

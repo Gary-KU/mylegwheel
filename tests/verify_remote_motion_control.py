@@ -79,7 +79,7 @@ int main(int argc,char **argv){
  assert(sizeof(WheelBalanceTraceRow)==180 && offsetof(WheelBalanceTraceRow,raw_ch2)==64);
  assert(offsetof(WheelBalanceTraceRow,servo_integral_next_m_s)==128 &&
         offsetof(WheelBalanceTraceRow,parking_blend)==176);
- assert(sizeof(WheelBalanceTraceDebug)==12+WHEEL_BALANCE_TRACE_ROWS*180 && sizeof(SbusSticks)==28);
+ assert(sizeof(WheelBalanceTraceDebug)==12+WHEEL_BALANCE_TRACE_ROWS*180 && sizeof(SbusSticks)==32);
  assert(WHEEL_BALANCE_TRACE_PERIOD_MS==80U);
  for(unsigned i=0;i<8;++i)motors[i].online=motors[i].joint_calibrated=1;
  pose(0);pose(1);g_balance.back_emf_ratio=0;g_dual_hold.feedforward_target_n=0;
@@ -209,7 +209,7 @@ int main(int argc,char **argv){
  puts("PASS: real task neutral arming, calibrated CH2 ramp/reference/release/reverse, parking relatch, bounded motion learning, CH1 signed differential/CAN, gyro overspeed, balance headroom, invalid input, OFF/loss zero and V5 tail");
 }
 '''
-sources=['App/Protocol/Src/robot_motion_command.c','App/Tasks/Src/wheel_leg_task.c', 'App/Tasks/Src/wheel_leg_observer.c',
+sources=['App/Protocol/Src/robot_motion_command.c','App/Tasks/Src/wheel_leg_task.c','App/Tasks/Src/wheel_leg_actuator.c','App/Tasks/Src/wheel_leg_balance.c','App/Tasks/Src/wheel_leg_dual_hold.c','App/Tasks/Src/wheel_leg_bench.c', 'App/Tasks/Src/wheel_leg_observer.c',
  'App/Services/Src/motor_command.c','App/Services/Src/lqr_startup_record.c',
  'tests/support/wheel_leg/Src/wheel_leg_control.c','Control/WheelLeg/Src/lqr_k.c',
  'Control/WheelLeg/Src/leg_pos.c','tests/support/wheel_leg/Src/leg_trajectory.c']
@@ -230,7 +230,7 @@ with tempfile.TemporaryDirectory(prefix='remote_motion_') as d:
    *[str(root/p) for p in sources],'-lm','-o',str(exe)],check=True)
   subprocess.run([str(exe),str(out)],check=True)
   if not tx:continue
-  raw=out.read_bytes();h=header_decode(raw[:128]);assert h['version']==5
+  raw=out.read_bytes();h=header_decode(raw[:128]);assert h['version']==6
   payload=h['payload_offset']
   assert record_crc(raw[:128],raw[payload:],raw[128:payload])==h['crc32']
   export(h,raw[payload:],tmp/'export.json','real task/CAN fixture',raw[128:payload])
@@ -249,4 +249,4 @@ with tempfile.TemporaryDirectory(prefix='remote_motion_') as d:
   assert len({len(r) for r in csv_rows})==1
   assert 'motion_damping_mNm' in csv_rows[0]
   assert all(row[csv_rows[0].index('motion_damping_mNm')]!='' for row in csv_rows[1:])
-  print('PASS: V5 CRC, measured yaw tail, actual per-wheel command decode and motion CSV')
+  print('PASS: V6 CRC, measured yaw tail, actual per-wheel command decode and motion CSV')

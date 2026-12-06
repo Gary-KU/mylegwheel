@@ -3172,7 +3172,7 @@ with tempfile.TemporaryDirectory(prefix="wheel_leg_") as directory:
     for name in ("main.h", "FreeRTOS.h", "task.h", "bsp_fdcan.h"):
         (tmp / name).write_text('#include "runtime.h"\n')
     (tmp / "test.c").write_text(harness)
-    sources = ["App/Protocol/Src/robot_motion_command.c","App/Tasks/Src/wheel_leg_task.c", "App/Tasks/Src/wheel_leg_observer.c", "App/Tasks/Src/wheel_leg_runtime.c",
+    sources = ["App/Protocol/Src/robot_motion_command.c","App/Tasks/Src/wheel_leg_task.c","App/Tasks/Src/wheel_leg_actuator.c","App/Tasks/Src/wheel_leg_balance.c","App/Tasks/Src/wheel_leg_dual_hold.c","App/Tasks/Src/wheel_leg_bench.c", "App/Tasks/Src/wheel_leg_observer.c", "App/Tasks/Src/wheel_leg_runtime.c",
                "App/Services/Src/motor_command.c",
                "tests/support/wheel_leg/Src/wheel_leg_control.c", "Control/WheelLeg/Src/lqr_k.c",
                "Control/WheelLeg/Src/leg_pos.c", "tests/support/wheel_leg/Src/leg_trajectory.c"]
