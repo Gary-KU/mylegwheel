@@ -3,6 +3,29 @@
 
 #include <math.h>
 
+static inline float leg_height_smooth_fraction(float fraction)
+{
+    float x=fmaxf(0, fminf(1,fraction));
+    return x*x*(3.0f-2.0f*x);
+}
+
+/* Ease the shared upward ramp before the existing 10-degree interlock. */
+static inline float leg_height_extension_scale(float split_rad)
+{
+    const float slow_rad=0.104719755f; /* 6 degrees */
+    const float slowest_rad=0.157079633f; /* 9 degrees */
+    const float fraction=(fabsf(split_rad)-slow_rad)/(slowest_rad-slow_rad);
+    return 1.0f-.75f*leg_height_smooth_fraction(fraction);
+}
+
+/* Give the lagging leg time to follow without commanding the leading leg
+ * to retract or injecting additional force into the lagging leg. */
+static inline float leg_height_extension_speed(float speed_m_s, float lead_m)
+{
+    const float fraction=leg_height_smooth_fraction((lead_m-.002f)/.004f);
+    return speed_m_s-.55f*fraction*fmaxf(0,speed_m_s);
+}
+
 /* Speed-loop integral is a force bias, in N. Its Ki has units N/m because
  * the integrated speed error is a distance. The caller owns reset on STOP,
  * the proportional term, force/current limits and mixed J^T anti-windup. */

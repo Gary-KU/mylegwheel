@@ -10,6 +10,8 @@ import json
 root = Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(root/'scripts'))
 from read_lqr_startup_record import header_decode, rows_decode, export, configuration_decode, record_crc
+bounded_reference_builds = (2026112101, 2026112102, 2026112103, 2026112104, 2026112105, 2026112106, 2026112107, 2026112108, 2026112109, 2026112110, 2026112111, 2026112112, 2026112113)
+simple_parking_builds = (2026111602, 2026111603, *bounded_reference_builds)
 mock = r'''
 #ifndef MOCK_H
 #define MOCK_H
@@ -51,6 +53,7 @@ volatile WheelOutputDebug g_wheel_output;
 volatile JointOutputDebug g_joint_output;
 volatile WheelTestDebug g_wheel_test;
 volatile RobotMotionDebug g_robot_motion;
+volatile uint16_t g_robot_raw_ch4=1683;
 volatile MotorFocDebug g_motor_foc;
 static unsigned transport_stopped=1,refresh_nodes=1;
 uint32_t MotorFoc_TransportMotionStopped(void) {return transport_stopped;}
@@ -98,7 +101,7 @@ static void rearm(void) {
  now+=200;LqrStartupRecord_Poll();assert(g_lqr_record.state==LQR_RECORD_READY);
 }
 int main(int argc,char **argv) {
- assert(sizeof(LqrRecordHeader)==128 && sizeof(LqrRecordRow)==512 &&
+ assert(sizeof(LqrRecordHeader)==128 && sizeof(LqrRecordRow)==544 &&
         sizeof(LqrRecordConfiguration)==384 && sizeof(LqrRecordData)<=LQR_RECORD_FLASH_BYTES);
  assert(VirtualAlloc((void*)LQR_RECORD_FLASH_ADDRESS,LQR_RECORD_FLASH_BYTES,MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE)==(void*)LQR_RECORD_FLASH_ADDRESS);
  memset((void*)LQR_RECORD_FLASH_ADDRESS,255,LQR_RECORD_FLASH_BYTES);
@@ -111,11 +114,22 @@ int main(int argc,char **argv) {
    sample.tick_ms=100+5*i;LqrStartupRecord_Capture(&sample);
    now=sample.tick_ms;LqrStartupRecord_Poll();
   }
-  assert(g_lqr_record.count==500 && g_lqr_record.reason==LQR_RECORD_FULL);
+  assert(g_lqr_record.count==480 && g_lqr_record.reason==LQR_RECORD_FULL);
   assert(g_lqr_record_data.header.period_ms==40 &&
-         g_lqr_record_data.rows[499].tick_ms==20060);
+         g_lqr_record_data.rows[479].tick_ms==19260);
   assert(!erases && !programs && g_robot_control.enable);
-  puts("PASS: production40ms cadence retains20s; recorder capacity never stops control or writes active Flash");
+  puts("PASS: production 40ms cadence retains 480 rows; filling the recorder never stops control or writes active Flash");
+  return 0;
+ }
+ if(argc>1 && strcmp(argv[1],"legacy5")==0) {
+  FILE *saved=fopen("record_v5.bin","rb");assert(saved);
+  assert(fread((void *)LQR_RECORD_FLASH_ADDRESS,1,512+3*512,saved)==512+3*512);
+  fclose(saved);
+  LqrRecordHeader old;
+  assert(LqrRecordStorage_Load(&old) && old.version==5 && old.count==3 && old.capacity==500);
+  LqrStartupRecord_Init();
+  assert(g_lqr_record.state==LQR_RECORD_SAVED && g_lqr_record.count==3 && !g_lqr_record.ram_valid);
+  assert(g_lqr_record_data.header.generation==old.generation);
   return 0;
  }
  if(argc>1 && strcmp(argv[1],"restart")==0) {
@@ -196,7 +210,7 @@ int main(int argc,char **argv) {
  }
  LqrStartupRecord_Init();assert(g_lqr_record.state==LQR_RECORD_READY);
  #if ROBOT_NATIVE_LQR
- assert(LQR_RECORD_BUILD_ID==2026111602U);
+ assert(LQR_RECORD_BUILD_ID==2026112112U);
  #endif
  assert(g_lqr_record.tail_ms==LQR_RECORD_TAIL_MS && LQR_RECORD_TAIL_MS==2000U);
  g_lqr_record.tail_ms=0; /* Immediate-freeze fixture for the existing decoder golden data. */
@@ -238,6 +252,7 @@ int main(int argc,char **argv) {
  g_robot_motion.translating=1;g_robot_motion.yaw_active=1;g_robot_motion.yaw_enable=1;
  g_robot_motion.yaw_feedback_direction=-1;
  g_wheel_output.voltage_mv[1]=-2079;g_robot_control.startup_phase=ROBOT_STARTUP_RAMP;
+ g_dual_hold.target_applied_m=.078f;
  on();LqrStartupRecord_Begin(&s);LqrStartupRecord_Capture(&s);
  assert(g_lqr_record.count==1 && g_lqr_record_data.rows[0].wheel_command_nm==-.03f);
  assert(fabsf(g_lqr_record_data.rows[0].state[2]-.2f)<1e-6f);
@@ -246,7 +261,7 @@ int main(int argc,char **argv) {
  s.tick_ms+=5;g_robot_control.last_fault.count=1;g_robot_control.last_fault.reason=ROBOT_FAULT_BODY_PITCH;
  s.joint_feedback_valid[2]=0;s.joint_feedback_age_ms[2]=100000;
  s.leg_valid[1]=0;s.length_speed_position_valid[1]=0;
- off();LqrStartupRecord_Capture(&s);
+ off();g_robot_raw_ch4=UINT16_MAX;g_dual_hold.target_applied_m=0;LqrStartupRecord_Capture(&s);
  assert(g_lqr_record.state==LQR_RECORD_FROZEN && g_lqr_record.reason==LQR_RECORD_FAULT && g_lqr_record.count==3);
  assert(!(g_lqr_record_data.rows[2].flags&1) && g_lqr_record_data.rows[2].fault_count==1);
  now=s.tick_ms;LqrStartupRecord_Poll();assert(!erases);
@@ -344,7 +359,7 @@ int main(int argc,char **argv) {
  assert(isnan(g_lqr_record_data.rows[0].foc_actual_iq_a[0]) && isnan(g_lqr_record_data.rows[0].foc_actual_iq_a[1]));
  assert(g_lqr_record_data.rows[0].feedback_detail==WHEEL_LEG_FEEDBACK_SKEW && g_lqr_record_data.rows[0].feedback_ms==7);
  refresh_nodes=1;g_motor_foc.node[0].fast_valid=1;now+=200;LqrStartupRecord_Poll();now+=100;LqrStartupRecord_Poll();
- assert(LqrRecordStorage_Load(&h) && h.version==5 && h.count==1 && !h.recorded_startup_ok);
+ assert(LqrRecordStorage_Load(&h) && h.version==6 && h.count==1 && !h.recorded_startup_ok);
  puts("PASS: first-cycle rejection retained, measured-current freshness, inactive-driver Flash guard");
  puts("PASS: launch/stop/fault/fall/tail/capacity/wrap, no active Flash writes, preserved trials, CRC/commit and failed-save retry");
 }
@@ -379,16 +394,22 @@ with tempfile.TemporaryDirectory(prefix='lqr_record_') as directory:
     subprocess.run([str(exe),'v4'],check=True,cwd=tmp)
     raw = (tmp/'record.bin').read_bytes()
     header = header_decode(raw[:128])
-    assert header['version']==5 and header['configuration']['wheel_rate_scale']==.5
+    assert header['version']==6 and header['configuration']['wheel_rate_scale']==.5
     assert header['recorded_startup_ok']
     config=configuration_decode(raw[128:512]);payload=raw[512:]
+    v5_payload=b''.join(payload[i:i+512] for i in range(0,len(payload),544))
+    v5_header=bytearray(raw[:128])
+    struct.pack_into('<4I',v5_header,4,5,2026112105,512,500)
+    struct.pack_into('<I',v5_header,120,record_crc(v5_header,v5_payload,raw[128:512]))
+    (tmp/'record_v5.bin').write_bytes(v5_header+raw[128:512]+v5_payload)
+    subprocess.run([str(production),'legacy5'],check=True,cwd=tmp)
     assert config['joint_encoder_ratio']==[1,1,1,1.5]
     assert config['joint_motor_id']==[1,2,5,6]
     assert config['foc_node_id']==[1,2,3,5,6,7] and config['foc_current_limit_a']==[2]*6
 
-    assert abs(config['shared_leg_Tp_limit_nm']-(0 if header['build_id'] in (2026110802,2026110803,2026110804,2026110805,2026110806,2026110807,2026110808,2026110809,2026110810,2026110811,2026110812,2026110813,2026110814,2026110815,2026110817,2026110818,2026110819,2026110820,2026110821,2026110822,2026110823,2026111201,2026111202,2026111203,2026111204,2026111205,2026111206,2026111207,2026111208,2026111211,2026111212,2026111213,2026111214,2026111215,2026111216,2026111217,2026111218,2026111219,2026111220,2026111221,2026111222,2026111423,2026111424,2026111525,2026111526,2026111527,2026111528,2026111529,2026111530,2026111531,2026111533,2026111602) else .12))<1e-7
+    assert abs(config['shared_leg_Tp_limit_nm']-(0 if header['build_id'] in (2026110802,2026110803,2026110804,2026110805,2026110806,2026110807,2026110808,2026110809,2026110810,2026110811,2026110812,2026110813,2026110814,2026110815,2026110817,2026110818,2026110819,2026110820,2026110821,2026110822,2026110823,2026111201,2026111202,2026111203,2026111204,2026111205,2026111206,2026111207,2026111208,2026111211,2026111212,2026111213,2026111214,2026111215,2026111216,2026111217,2026111218,2026111219,2026111220,2026111221,2026111222,2026111423,2026111424,2026111525,2026111526,2026111527,2026111528,2026111529,2026111530,2026111531,2026111533,*simple_parking_builds) else .12))<1e-7
     assert record_crc(raw[:128],payload,raw[128:512]) == header['crc32']
-    rows = rows_decode(payload,header['count'],header['start_tick_ms'],5,config)
+    rows = rows_decode(payload,header['count'],header['start_tick_ms'],header['version'],config)
     assert abs(rows[0]['left_wheel_torque_command_nm']+.029)<1e-7
     assert rows[0]['foc_actual_iq_a']==[.25,.5,.75,1.25,1.5,1.75]
     assert rows[0]['foc_mode']==[3]*6 and rows[-1]['foc_actual_iq_a']==[0]*6
@@ -401,7 +422,7 @@ with tempfile.TemporaryDirectory(prefix='lqr_record_') as directory:
     assert rows[0]['leg_length_m'][1]>.0799 and rows[-1]['fault_reason']==10
     assert rows[-1]['fault_reason_text']=='excessive body pitch'
     assert not rows[0]['new_fault_event'] and rows[-1]['new_fault_event']
-    assert rows[0]['leg_Tp_saturated']==(header['build_id'] not in (2026110802,2026110803,2026110804,2026110805,2026110806,2026110807,2026110808,2026110809,2026110810,2026110811,2026110812,2026110813,2026110814,2026110815,2026110817,2026110818,2026110819,2026110820,2026110821,2026110822,2026110823,2026111201,2026111202,2026111203,2026111204,2026111205,2026111206,2026111207,2026111208,2026111211,2026111212,2026111213,2026111214,2026111215,2026111216,2026111217,2026111218,2026111219,2026111220,2026111221,2026111222,2026111423,2026111424,2026111525,2026111526,2026111527,2026111528,2026111529,2026111530,2026111531,2026111533,2026111602))
+    assert rows[0]['leg_Tp_saturated']==(header['build_id'] not in (2026110802,2026110803,2026110804,2026110805,2026110806,2026110807,2026110808,2026110809,2026110810,2026110811,2026110812,2026110813,2026110814,2026110815,2026110817,2026110818,2026110819,2026110820,2026110821,2026110822,2026110823,2026111201,2026111202,2026111203,2026111204,2026111205,2026111206,2026111207,2026111208,2026111211,2026111212,2026111213,2026111214,2026111215,2026111216,2026111217,2026111218,2026111219,2026111220,2026111221,2026111222,2026111423,2026111424,2026111525,2026111526,2026111527,2026111528,2026111529,2026111530,2026111531,2026111533,*simple_parking_builds))
     assert rows[0]['joint_output_saturated']
     assert rows[0]['sync_priority_limited'] and not rows[-1]['sync_priority_limited']
     assert rows[0]['joint_shaft_speed_rad_s']==[-1,2,3,-6]
@@ -414,7 +435,40 @@ with tempfile.TemporaryDirectory(prefix='lqr_record_') as directory:
     assert not rows[-1]['length_position_speed_valid'][1]
     export(header,payload,tmp/'record.json','emulated Flash',raw[128:512])
     report=json.loads((tmp/'record.json').read_text(encoding='utf-8'))
-    if header['build_id'] in (2026111217,2026111218,2026111219,2026111220,2026111221,2026111222,2026111423,2026111424,2026111525,2026111526,2026111527,2026111528,2026111529,2026111530,2026111531,2026111533,2026111602):
+    assert report['records'][0]['raw_ch4']==1683
+    assert abs(report['records'][0]['leg_target_applied_m']-.078)<1e-7
+    assert report['records'][-1]['raw_ch4'] is None and report['records'][-1]['leg_target_applied_m']==0
+    assert 'raw_ch4,leg_target_applied_mm' in (tmp/'record.csv').read_text(encoding='utf-8').splitlines()[0]
+    if header['build_id']==2026112112:
+        assert report['header']['remote_leg_length_control']['target_range_mm']==[45,125]
+        assert report['header']['remote_leg_length_control']['split_guard_deg']==10
+        assert 'already reached by both legs' in report['header']['remote_leg_length_control']['operation']
+        assert '0.80 m/s2' in report['header']['parking_revision']
+    # Decode each historical build with the same V5 sample payload.
+    legacy_rows=None
+    for build_id, deceleration, diag_age in (
+        (2026112101,'0.80',None), (2026112102,'0.80',None),
+        (2026112103,'1.20',40), (2026112104,'1.20',50), (2026112105,'1.20',50),
+    ):
+        struct.pack_into('<I',v5_header,8,build_id)
+        struct.pack_into('<I',v5_header,120,record_crc(v5_header,v5_payload,raw[128:512]))
+        path=tmp/f'legacy{build_id}.json'
+        export(header_decode(v5_header),v5_payload,path,'emulated legacy Flash',raw[128:512])
+        legacy=json.loads(path.read_bytes())
+        if legacy_rows is None:
+            legacy_rows=legacy['records']
+        assert legacy['records']==legacy_rows and 'raw_ch4' not in legacy_rows[0]
+        details=legacy['header']
+        governor=details['normal_balance_servo_design']['governor']
+        assert f'toward zero at {deceleration} m/s2' in governor and '0.04 m/s for 100 ms' in governor
+        assert ('fresh drive request' in governor)==(build_id>=2026112102)
+        assert ('A brake initiated by neutral stick can resume' in governor)==(build_id>=2026112103)
+        if diag_age is not None:
+            assert details['a1_feedback_max_age_ms']=={'DIAGNOSTIC':diag_age,'STATUS':40,'FAST':10}
+        else:
+            assert 'a1_feedback_max_age_ms' not in details
+        assert ('remote_leg_length_control' in details)==(build_id==2026112105)
+    if header['build_id'] in (2026111217,2026111218,2026111219,2026111220,2026111221,2026111222,2026111423,2026111424,2026111525,2026111526,2026111527,2026111528,2026111529,2026111530,2026111531,2026111533,*simple_parking_builds):
         recorded=report['header']
         assert recorded['control_mode']=='native LQR'
         assert recorded['configuration']['leg_speed_kp']==30
@@ -428,10 +482,16 @@ with tempfile.TemporaryDirectory(prefix='lqr_record_') as directory:
         assert height['support_feedforward_ready_error_n']==.05
         assert 'support-feedforward-ready gate' in recorded['native_lqr_semantics']
         assert 'no run-duration cutoff' in recorded['native_lqr_semantics']
-        if header['build_id'] in (2026111424,2026111525,2026111526,2026111527,2026111528,2026111529,2026111530,2026111531,2026111533,2026111602):
-            assert 'local/hard/remote current caps and10A/s current slew retained' in recorded['native_lqr_semantics']
-            assert 'without clipping the position feedback' in recorded['position_reference_semantics']
-            assert '+/-0.30m' not in recorded['position_reference_semantics']
+        if header['build_id'] in (2026111424,2026111525,2026111526,2026111527,2026111528,2026111529,2026111530,2026111531,2026111533,*simple_parking_builds):
+            if header['build_id'] in bounded_reference_builds:
+                assert 'local/hard/remote current caps and 10 A/s current slew' in recorded['native_lqr_semantics']
+                assert 'physical parking goal' in recorded['position_reference_semantics']
+                assert 'active position reference' in recorded['position_reference_semantics']
+                assert report['records'][0]['motion_speed_error_m_s']==rows[0]['state'][3]-rows[0]['reference'][3]
+            else:
+                assert 'local/hard/remote current caps and10A/s current slew retained' in recorded['native_lqr_semantics']
+                assert 'without clipping the position feedback' in recorded['position_reference_semantics']
+                assert '+/-0.30m' not in recorded['position_reference_semantics']
         else:
             assert 'Motor2A caps and10A/s current slew retained' in recorded['native_lqr_semantics']
             assert '+/-0.30m' in recorded['position_reference_semantics']
@@ -446,7 +506,7 @@ with tempfile.TemporaryDirectory(prefix='lqr_record_') as directory:
         assert '+/-5cm' in historical['position_reference_semantics']
         assert 'overlength support subtraction defaults OFF' in historical['native_lqr_semantics']
         assert 'native_lqr_design' not in historical and 'height_control_build_defaults' not in historical
-        if header['build_id'] in (2026111220,2026111221,2026111222,2026111423,2026111424,2026111525,2026111526,2026111527,2026111528,2026111529,2026111530,2026111531,2026111533,2026111602):
+        if header['build_id'] in (2026111220,2026111221,2026111222,2026111423,2026111424,2026111525,2026111526,2026111527,2026111528,2026111529,2026111530,2026111531,2026111533,*simple_parking_builds):
             old=header_decode(raw[:128]);old['build_id']=2026111219
             export(old,payload,tmp/'historical1219.json','historical1219 semantic fixture',raw[128:512])
             old=json.loads((tmp/'historical1219.json').read_text(encoding='utf-8'))['header']
@@ -489,36 +549,45 @@ with tempfile.TemporaryDirectory(prefix='lqr_record_') as directory:
                     assert 'active correction OFF' in legacy['parking_revision']
                     assert 'manual_trim_default_deg' not in old_bias
                     assert 'off_disables_observer' not in old_bias
-                if header['build_id'] in (2026111424,2026111525,2026111526,2026111527,2026111528,2026111529,2026111530,2026111531,2026111533,2026111602):
+                if header['build_id'] in (2026111424,2026111525,2026111526,2026111527,2026111528,2026111529,2026111530,2026111531,2026111533,*simple_parking_builds):
                     servo=recorded['normal_balance_servo_design']
                     assert servo['Q']==[800,15,200,40,8000,80,100]
                     assert servo['R']==[100000,10000] and servo['sample_s']==.005
-                    assert 'without a30cm/60cm P-input cap' in servo['parking_position_error']
-                    assert 'below0.04m/s for100ms' in servo['governor']
+                    if header['build_id'] in bounded_reference_builds:
+                        assert 'active position reference' in servo['parking_position_error']
+                        assert '0.40 m/s' in servo['governor']
+                        assert '0.04 m/s for 100 ms' in servo['governor']
+                    else:
+                        assert 'without a30cm/60cm P-input cap' in servo['parking_position_error']
+                        assert 'below0.04m/s for100ms' in servo['governor']
                     assert servo['gravity_application_default']==0
                     assert 'measured speed' in servo['governor']
                     assert 'z_k' in servo['integral'] and 'z_next' in servo['integral']
                     assert 'normal_balance_servo_design' not in old
-                if header['build_id'] in (2026111528,2026111529,2026111530,2026111531,2026111533,2026111602):
+                if header['build_id'] in (2026111528,2026111529,2026111530,2026111531,2026111533,*simple_parking_builds):
                     assert recorded['current_limit_semantics']['fixed_remote_iq_limit_a']==3.0
                     assert 'PREPARE/RAMP' in recorded['trim_application_semantics']
                     schedule=recorded['normal_balance_servo_design']['parking_schedule']
                     assert schedule['transition_s']==.5
                     assert 'First accepted forward-neutral tick' in schedule['activation']
                     assert 'yaw request' in schedule['activation']
-                    assert '100ms' in schedule['reference_continuity']
+                    if header['build_id'] in bounded_reference_builds:
+                        assert '0.40 m/s' in schedule['reference_continuity']
+                        assert 'measured travel increment' in schedule['reference_continuity']
+                    else:
+                        assert '100ms' in schedule['reference_continuity']
                     legacy=header_decode(raw[:128]);legacy['build_id']=2026111527
                     export(legacy,payload,tmp/'historical1527.json','historical1527 semantic fixture',raw[128:512])
                     legacy=json.loads((tmp/'historical1527.json').read_text(encoding='utf-8'))['header']
                     assert 'neither tracking nor braking' in legacy['normal_balance_servo_design']['parking_schedule']['activation']
                     assert legacy['current_limit_semantics']['fixed_remote_iq_limit_a']==3.0
-                if header['build_id'] in (2026111529,2026111530,2026111531,2026111533,2026111602):
+                if header['build_id'] in (2026111529,2026111530,2026111531,2026111533,*simple_parking_builds):
                     pairing=recorded['feedback_pairing_semantics']
                     assert recorded['normal_balance_servo_design']['parking_schedule']['R']==[100000,40000]
                     assert pairing['freshness_ms']==10 and pairing['max_same_leg_skew_ms']==6
                     assert 'real FAST receive history' in pairing['selection']
                     assert 'retimestamping' in pairing['timestamps']
-                if header['build_id'] in (2026111530,2026111531,2026111533,2026111602):
+                if header['build_id'] in (2026111530,2026111531,2026111533,*simple_parking_builds):
                     diagnostic=recorded['feedback_failure_diagnostics']
                     assert diagnostic['ram_symbol']=='g_motor_foc_feedback_failure'
                     assert 'no later live-node reread' in diagnostic['source']

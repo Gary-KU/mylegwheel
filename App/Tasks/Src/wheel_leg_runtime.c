@@ -1,5 +1,6 @@
 #include "wheel_leg_runtime.h"
 #include "wheel_leg_task.h"
+#include "wheel_leg_observer.h"
 #include "lqr_startup_record.h"
 #include "main.h"
 #include "FreeRTOS.h"
@@ -55,7 +56,7 @@ static void runtime_record_cycles(uint32_t elapsed, uint32_t clock_hz)
     if (elapsed > g_wheel_leg_runtime.max_cycles) g_wheel_leg_runtime.max_cycles = elapsed;
     if (us > g_wheel_leg_runtime.max_us) g_wheel_leg_runtime.max_us = us;
     ++g_wheel_leg_runtime.samples;
-    /* 严格超过 5 ms 才计超预算；直接比较周期数，避免微秒取整掩盖超时。 */
+    /* Compare raw cycles to the cycle budget before rounding to microseconds. */
     if ((uint64_t)elapsed * 1000U > (uint64_t)clock_hz * WHEEL_LEG_CONTROL_PERIOD_MS)
         ++g_wheel_leg_runtime.budget_overruns;
 }
@@ -87,6 +88,9 @@ static void WheelLeg_Task(void *argument)
     TickType_t last = xTaskGetTickCount();
     TickType_t last_stack_sample = last;
     uint32_t stack_sampled = 0U;
+#if WHEEL_LEG_CONTROL_PERIOD_MS == 3U || WHEEL_LEG_CONTROL_PERIOD_MS == 5U
+    uint32_t extra_observation = 1U;
+#endif
     (void)argument;
     runtime_counter_init();
     for (;;) {
@@ -104,6 +108,29 @@ static void WheelLeg_Task(void *argument)
         now = xTaskGetTickCount();
         if ((TickType_t)(now - last) > pdMS_TO_TICKS(WHEEL_LEG_CONTROL_PERIOD_MS)) last = now;
         runtime_timing_finish(started);
+#if WHEEL_LEG_CONTROL_PERIOD_MS == 3U || WHEEL_LEG_CONTROL_PERIOD_MS == 5U
+#if WHEEL_LEG_CONTROL_PERIOD_MS == 3U
+        /* 0/2/3 ms in each 6 ms pair, including both control snapshots. */
+        const TickType_t last_offset = 1U + extra_observation;
+#else
+        /* 0/2/3/5/7 ms in each 10 ms pair for the legacy control cadence. */
+        const TickType_t last_offset = 2U + extra_observation;
+#endif
+        extra_observation = !extra_observation;
+        for (TickType_t offset = 2U; offset <= last_offset; ++offset) {
+            TickType_t slot = last;
+            const TickType_t delay = pdMS_TO_TICKS(offset);
+            if ((TickType_t)(xTaskGetTickCount() - slot) < delay)
+                vTaskDelayUntil(&slot, delay);
+            if (xTaskGetTickCount() == last + delay) WheelLeg_ObserveBetweenControls();
+            else ++g_wheel_leg_runtime.skipped_observation_slots;
+        }
+        /* If an observation overruns the control boundary, run the pending
+         * control once and start its next period there instead of catching up. */
+        now = xTaskGetTickCount();
+        const TickType_t period = pdMS_TO_TICKS(WHEEL_LEG_CONTROL_PERIOD_MS);
+        if ((TickType_t)(now - last) > period) last = now - period;
+#endif
         vTaskDelayUntil(&last, pdMS_TO_TICKS(WHEEL_LEG_CONTROL_PERIOD_MS));
     }
 }

@@ -3,7 +3,10 @@
 
 #include <stdint.h>
 
-#define WHEEL_LEG_CONTROL_PERIOD_MS 5U
+#include "motor_foc_config.h"
+
+#define WHEEL_LEG_CONTROL_PERIOD_MS MOTOR_FOC_TARGET_PERIOD_MS
+#define WHEEL_LEG_MAX_UPDATE_GAP_MS 10U
 #define WHEEL_LEG_STACK_SAMPLE_PERIOD_MS 1000U
 
 /* 迭代经过时间包含中断/抢占及栈诊断，不是任务独占 CPU 时间；不包含休眠。
@@ -12,6 +15,7 @@ typedef struct {
     uint32_t available, core_clock_hz;
     uint32_t samples, last_cycles, max_cycles;
     uint32_t last_us, max_us, budget_overruns;
+    uint32_t skipped_observation_slots;
 } WheelLegRuntimeDebug;
 
 extern volatile WheelLegRuntimeDebug g_wheel_leg_runtime;

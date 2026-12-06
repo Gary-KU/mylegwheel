@@ -16,7 +16,7 @@ def main():
     root = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--keil-root", type=Path, default=None)
-    parser.add_argument("--profile", choices=("default", "foc-current", "legacy-voltage", "read-only", "capture", "leg-pd-left", "leg-pd-right", "leg-voltage-left", "leg-voltage-right"), default="default")
+    parser.add_argument("--profile", choices=("default", "foc-current", "foc-group", "foc-group-bench", "legacy-voltage", "read-only", "capture", "leg-pd-left", "leg-pd-right", "leg-voltage-left", "leg-voltage-right"), default="default")
     parser.add_argument("--output-dir", type=Path, default=None,
                         help="Write firmware, objects and logs to this directory under build/; relative paths use the project root.")
     args = parser.parse_args()
@@ -61,6 +61,15 @@ def main():
     if common.findtext("DebugInformation") == "1":
         flags.append("-gdwarf-3")
     flags += ["-D" + value for value in controls.findtext("Define").split(",") if value]
+    if args.profile != "default":
+        # Only the explicit group profiles inherit the vehicle CAN protocol.
+        flags = [flag for flag in flags if flag.split("=", 1)[0] != "-DMOTOR_FOC_GROUP_CURRENT"]
+        group_current = int(args.profile in ("foc-group", "foc-group-bench"))
+        flags.append(f"-DMOTOR_FOC_GROUP_CURRENT={group_current}")
+    if args.profile not in ("default", "foc-group"):
+        flags = [flag for flag in flags if flag.split("=", 1)[0] != "-DBOARD_FEEDBACK_BUZZER_ENABLED"]
+    if args.profile == "foc-group-bench":
+        flags.append("-DMOTOR_FOC_GROUP_BENCH=1")
     if args.profile == "legacy-voltage":
         flags = [flag for flag in flags if not flag.startswith("-DMYLEGWHEEL_A1_CURRENT=")]
         flags.append("-DMYLEGWHEEL_A1_CURRENT=0")

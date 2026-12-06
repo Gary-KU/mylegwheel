@@ -6,6 +6,13 @@
 /* 在控制任务中每拍调用：采集反馈、检查时效并生成完整观测快照，不发送电机指令。
  * 反馈/周期异常仍返回带有效位和故障详情的快照，由控制层决定停机。 */
 void WheelLeg_Observe(WheelLegDebug *out);
+void WheelLeg_ObserveBetweenControls(void);
+
+typedef struct {
+    uint32_t samples, valid_samples, first_ms, last_ms, max_gap_ms;
+    uint32_t coincident_control_samples;
+} WheelLegObservationTiming;
+extern volatile WheelLegObservationTiming g_wheel_leg_observation_timing;
 /* Called only by the actual controller fault path. Latches this observation's
  * first rejected A1 snapshot; never re-reads a live node after recovery. */
 void WheelLeg_LatchFeedbackFailure(const WheelLegDebug *out);

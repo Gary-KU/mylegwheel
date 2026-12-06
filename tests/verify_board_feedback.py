@@ -58,8 +58,8 @@ static void Buzzer_SetFrequency(uint16_t hz) {
     note_times[note_count++] = now_tick - boot_tick;
 }
 static void IMU_Task_Start(void) {
-    /* First note must be running before sensor initialization is released. */
-    assert(note_count == 1 && frequencies[0] != 0);
+    if (BOARD_FEEDBACK_BUZZER_ENABLED) assert(note_count == 1 && frequencies[0] != 0);
+    else assert(note_count == 0);
     ++released;
 }
 static void LED_Set(uint8_t r, uint8_t g, uint8_t b, TickType_t now) {
@@ -146,7 +146,12 @@ static void check_task(uint32_t start, uint32_t stall) {
     alarms=0;g_board_feedback=(BoardFeedbackDebug){0};g_robot_control=(RobotControlDebug){0};
     imu_status = 0xFFU;
     if (setjmp(task_end) == 0) BoardFeedback_Task(NULL);
-    assert(released == 1 && note_count == 6);
+    assert(released == 1);
+    if (!BOARD_FEEDBACK_BUZZER_ENABLED) {
+        assert(note_count == 0 && g_board_feedback.frequency_hz == 0);
+        return;
+    }
+    assert(note_count == 6);
     for (unsigned i = 0; i < 6; ++i) {
         assert(frequencies[i] == expected_hz[i]);
         if (!stall) assert(note_times[i] == expected_ms[i]);
@@ -194,7 +199,12 @@ static void check_alarms(uint32_t start) {
     imu_status=0xFF;g_board_feedback=(BoardFeedbackDebug){.buzzer_enable=1};
     g_robot_control=(RobotControlDebug){.remote_enable=1,.remote_status=3};
     if(setjmp(task_end)==0) BoardFeedback_Task(NULL);
-    assert(released==1 && note_count==sizeof(expected_hz)/sizeof(expected_hz[0]));
+    assert(released==1 && g_board_feedback.frequency_hz==0);
+    if (!BOARD_FEEDBACK_BUZZER_ENABLED) {
+        assert(note_count==0);
+        return;
+    }
+    assert(note_count==sizeof(expected_hz)/sizeof(expected_hz[0]));
     for(unsigned n=0;n<note_count;n++) {assert(frequencies[n]==expected_hz[n]);assert(note_times[n]==expected_ms[n]);}
     assert(g_board_feedback.frequency_hz==0);
 }
@@ -208,7 +218,9 @@ int main(void) {
     check_task(0xFFFFFFE0U, 0); /* Tick wrap during first note. */
     check_task(0, 1); /* Task preemption beyond end of startup melody. */
     check_classify();check_patterns();check_alarms(0);check_alarms(0xFFFFF000U);
-    puts("PASS: GRB/reset, startup melody, coherent status, 1/2/3 LED/beep groups, priorities, missing readiness, recovery/OFF silence, mute, IMU timeout, tick wrap and preemption");
+    puts(BOARD_FEEDBACK_BUZZER_ENABLED ?
+         "PASS: startup melody, alarm cadence, LED status, IMU startup and tick wrap" :
+         "PASS: muted startup and alarms, LED status, IMU startup and tick wrap");
     return 0;
 }
 '''
@@ -221,8 +233,9 @@ with tempfile.TemporaryDirectory(prefix="board_feedback_test_") as folder:
     test_c = temp / "feedback.c"
     test_c.write_text(harness)
     exe = temp / "verify.exe"
-    subprocess.run(["gcc", "-std=c99", "-Wall", "-Wextra", "-Werror",
-                    "-I", str(root / "App/Services/Inc"), "-I", str(root / "App/Tasks/Inc"),
-                    "-I", str(root / "Control/WheelLeg/Inc"), "-I", str(root / "App/Protocol/Inc"),
-                    str(test_c), "-o", str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
+    for flags in ([], ["-DBOARD_FEEDBACK_BUZZER_ENABLED=1"]):
+        subprocess.run(["gcc", "-std=c99", "-Wall", "-Wextra", "-Werror", *flags,
+                        "-I", str(root / "App/Services/Inc"), "-I", str(root / "App/Tasks/Inc"),
+                        "-I", str(root / "Control/WheelLeg/Inc"), "-I", str(root / "App/Protocol/Inc"),
+                        str(test_c), "-o", str(exe)], check=True)
+        subprocess.run([str(exe)], check=True)

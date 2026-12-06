@@ -48,7 +48,7 @@ unsigned critical_depth;
 static FDCAN_GlobalTypeDef hw;
 FDCAN_HandleTypeDef hfdcan1;
 static uint32_t now, queued, stop_calls, start_calls, notice, invalidations;
-static uint32_t fault_notices, aborts, decoded, stopped, refill;
+static uint32_t fault_notices, aborts, decoded, compact_decoded, stopped, refill;
 static uint32_t fail_stop, fail_start, fail_notice, fail_read;
 static FDCAN_ProtocolStatusTypeDef protocol;
 uint32_t HAL_GetTick(void) { return now; }
@@ -106,6 +106,10 @@ void MotorFoc_InvalidateFromISR(void) {++invalidations;}
 uint32_t MotorFoc_OnFrame(uint32_t id,const uint8_t d[8],uint32_t stamp) {
     (void)id;(void)d;(void)stamp;++decoded;return 1;
 }
+uint32_t MotorFoc_OnCompactFast(uint32_t id,const uint8_t d[6],uint32_t stamp) {
+    assert(id==0x741U && d[5]==0x91U && stamp==now);
+    ++compact_decoded; return 1U;
+}
 uint8_t MotorFoc_GetFeedback(uint8_t id,MotorFeedback *f) {memset(f,0,sizeof(*f));f->motor_id=id;f->online=1;return 1;}
 uint8_t MotorFoc_GetFeedbackWithHealth(uint8_t id,MotorFeedback *f,MotorFeedbackHealth *health) {
     if(health) {memset(health,0,sizeof(*health));health->valid=1;health->motor_id=id;}
@@ -118,7 +122,7 @@ void FdcanDeadline_AbortAll(void) {++aborts;}
 
 static void reset(uint32_t stamp) {
     now=stamp; queued=stop_calls=start_calls=notice=invalidations=0;
-    fault_notices=aborts=decoded=stopped=refill=0;
+    fault_notices=aborts=decoded=compact_decoded=stopped=refill=0;
     fail_stop=fail_start=fail_notice=fail_read=0;
     protocol=(FDCAN_ProtocolStatusTypeDef){0}; hw=(FDCAN_GlobalTypeDef){0};
     hfdcan1=(FDCAN_HandleTypeDef){0,HAL_FDCAN_STATE_BUSY,&hw};
@@ -137,6 +141,15 @@ static void begin_attempt(void) {
 }
 int main(void) {
     MotorFeedback f;
+    reset(100);
+    FDCAN_RxHeaderTypeDef compact={0x741,FDCAN_STANDARD_ID,FDCAN_DATA_FRAME,FDCAN_DLC_BYTES_6,FDCAN_CLASSIC_CAN};
+    uint8_t payload[8]={0,0,0,0,0,0x91,0,0};
+    CAN_ProcessFeedback(&compact,payload,receive_epoch);
+    assert(compact_decoded==1U && !decoded && g_motor_can.decoded_frames==1U);
+    CAN_ProcessFeedback(&compact,payload,receive_epoch+1U);
+    compact.DataLength=FDCAN_DLC_BYTES_5;
+    CAN_ProcessFeedback(&compact,payload,receive_epoch);
+    assert(compact_decoded==1U);
     reset(100); busoff();
     assert(CAN_ServiceRecovery() && fault_notices==1 && aborts==1);
     now+=1000; assert(CAN_ServiceRecovery() && !start_calls); /* owner still active */
@@ -224,6 +237,7 @@ with tempfile.TemporaryDirectory(prefix='mylegwheel_busoff_') as directory:
 void MotorFoc_Init(void);
 void MotorFoc_InvalidateFromISR(void);
 uint32_t MotorFoc_OnFrame(uint32_t,const uint8_t [8],uint32_t);
+uint32_t MotorFoc_OnCompactFast(uint32_t,const uint8_t [6],uint32_t);
 uint8_t MotorFoc_GetFeedback(uint8_t,MotorFeedback *);
 uint8_t MotorFoc_GetFeedbackWithHealth(uint8_t,MotorFeedback *,MotorFeedbackHealth *);
 ''')

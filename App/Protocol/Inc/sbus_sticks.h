@@ -19,13 +19,14 @@ typedef struct {
 typedef struct {
     float yaw;       /* CH1: right positive. */
     float forward;   /* CH2: forward positive. */
-    float height;    /* CH3: raise positive. */
-    float auxiliary; /* CH4: right positive, currently unused. */
+    float height;    /* CH3: preview axis. */
+    float auxiliary; /* CH4: right positive, leg-length adjustment. */
     uint32_t received_ms;
     uint32_t frame_count;
     uint8_t valid;
     uint8_t calibrated; /* Required motion axes have measured endpoints/center. */
     uint16_t raw_ch2; /* Same coherent frame as forward; UINT16_MAX when invalid. */
+    uint16_t raw_ch4; /* Same coherent frame as auxiliary; UINT16_MAX when invalid. */
 } SbusSticks;
 
 enum {

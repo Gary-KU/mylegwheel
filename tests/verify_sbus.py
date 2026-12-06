@@ -332,7 +332,7 @@ static void test_receiver(void) {
     /* Signed processed values preserve raw data, zero on neutral and loss. */
     {
         SbusSticks sticks;
-        assert(sizeof(SbusSticks)==28); /* raw CH2 uses the old tail padding. */
+        assert(sizeof(SbusSticks)==32);
         SbusAxisCalibration saved = g_sbus_axis_calibration[0];
         for (unsigned axis = 0; axis < 4; ++axis) b.channel[axis] = g_sbus_axis_calibration[axis].center;
         send_frame(&b); assert(SBUS_GetSticks(&sticks) && sticks.calibrated);
@@ -341,7 +341,15 @@ static void test_receiver(void) {
         assert(SBUS_GetSticks(&sticks) && sticks.raw_ch2==b.channel[1]);
         assert(g_sbus_axis_calibration[0].minimum==325 && g_sbus_axis_calibration[0].center==1011);
         assert(g_sbus_axis_calibration[1].minimum==317 && g_sbus_axis_calibration[1].center==1007);
-        /* Only the two used motion axes must be swept; unused axes stay still. */
+        b.channel[3]=302;send_frame(&b);
+        assert(SBUS_GetSticks(&sticks) && sticks.auxiliary==-1.0f && sticks.raw_ch4==302);
+        expect_state(&b, 1);
+        b.channel[3]=1683;send_frame(&b);
+        assert(SBUS_GetSticks(&sticks) && sticks.auxiliary==1.0f && sticks.raw_ch4==1683);
+        expect_state(&b, 1);
+        b.channel[3]=996;send_frame(&b);
+        assert(SBUS_GetSticks(&sticks) && sticks.auxiliary==0.0f && sticks.raw_ch4==996);
+        /* CH4 has its own preset. The driving-axis calibration still sweeps CH1/CH2. */
         g_sbus_debug.calibration_command=1;
         b.channel[0]=325;b.channel[1]=317;send_frame(&b);
         b.channel[0]=1706;b.channel[1]=1698;send_frame(&b);
@@ -355,7 +363,7 @@ static void test_receiver(void) {
         assert(sticks.raw_ch2==b.channel[1] && sticks.frame_count>0 && sticks.received_ms==now_ms);
         expect_state(&b, 1);
         b.failsafe = 1; send_frame(&b); assert(!SBUS_GetSticks(&sticks) && sticks.yaw == 0 && sticks.forward == 0);
-        assert(sticks.raw_ch2==UINT16_MAX);
+        assert(sticks.raw_ch2==UINT16_MAX && sticks.raw_ch4==UINT16_MAX);
         b.failsafe = 0; send_frame(&b);
         now_ms += 101; assert(!SBUS_GetSticks(&sticks) && sticks.yaw == 0);
         assert(sticks.raw_ch2==UINT16_MAX);

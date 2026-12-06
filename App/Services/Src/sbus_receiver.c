@@ -39,9 +39,8 @@ static volatile SbusDiagnostics counters;
 static uint32_t decoder_last_rx_ms;
 static uint8_t decoder_has_timestamp;
 volatile SbusDebug g_sbus_debug;
-/* CH1/CH2 use the measured motion preset when selected. Unused CH3/CH4
- * retain preview spans and do not enable any height/auxiliary actuator.
- */
+/* CH1/CH2 may use the measured motion preset. CH4 has its own measured
+ * endpoints; CH3 remains a preview axis. */
 volatile SbusAxisCalibration g_sbus_axis_calibration[SBUS_STICK_COUNT] = {
 #if SBUS_USE_MEASURED_MOTION_PRESET
     {SBUS_CH1_MEASURED_MIN, SBUS_CH1_MEASURED_CENTER, SBUS_CH1_MEASURED_MAX, SBUS_STICK_DEADBAND, 1},
@@ -51,7 +50,7 @@ volatile SbusAxisCalibration g_sbus_axis_calibration[SBUS_STICK_COUNT] = {
     {0U, 1017U, 2047U, SBUS_STICK_DEADBAND, 1},
 #endif
     {0U, 1032U, 2047U, SBUS_STICK_DEADBAND, 1},
-    {0U, 998U, 2047U, SBUS_STICK_DEADBAND, 1}
+    {SBUS_CH4_MEASURED_MIN, SBUS_CH4_MEASURED_CENTER, SBUS_CH4_MEASURED_MAX, SBUS_STICK_DEADBAND, 1}
 };
 static SbusStickCalibration stick_calibration={.required_axes=SBUS_MOTION_CALIBRATION_MASK};
 static uint8_t calibrated_axes=SBUS_USE_MEASURED_MOTION_PRESET ? SBUS_MOTION_CALIBRATION_MASK : 0U;
@@ -64,6 +63,7 @@ static void SBUS_ClearStickDebug(void)
     g_sbus_debug.sticks.auxiliary = 0.0f;
     g_sbus_debug.sticks.valid = 0U;
     g_sbus_debug.sticks.raw_ch2 = UINT16_MAX;
+    g_sbus_debug.sticks.raw_ch4 = UINT16_MAX;
 }
 
 void SBUS_Init(void)
@@ -350,6 +350,7 @@ uint8_t SBUS_GetSticks(SbusSticks *sticks)
     if (sticks == NULL) return 0U;
     memset(sticks, 0, sizeof(*sticks));
     sticks->raw_ch2 = UINT16_MAX;
+    sticks->raw_ch4 = UINT16_MAX;
     taskENTER_CRITICAL();
     link_ok = SBUS_GetState(&state);
     calibration_busy = stick_calibration.stage == SBUS_CAL_RANGE ||
@@ -369,6 +370,7 @@ uint8_t SBUS_GetSticks(SbusSticks *sticks)
     sticks->height = SBUS_NormalizeAxis(state.frame.channel[2], &calibration[2]);
     sticks->auxiliary = SBUS_NormalizeAxis(state.frame.channel[3], &calibration[3]);
     sticks->raw_ch2 = state.frame.channel[1];
+    sticks->raw_ch4 = state.frame.channel[3];
     sticks->valid = 1U;
     return 1U;
 }

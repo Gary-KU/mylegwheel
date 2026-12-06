@@ -7,6 +7,11 @@
 extern "C" {
 #endif
 
+/* Compile-time mute for both the power-on melody and warning beeps. */
+#ifndef BOARD_FEEDBACK_BUZZER_ENABLED
+#define BOARD_FEEDBACK_BUZZER_ENABLED 0U
+#endif
+
 /* PA7: one WS2812B, SPI1/DMA1 Stream0. PB15: passive buzzer, TIM12 CH2. */
 typedef enum {
     BOARD_FEEDBACK_IDLE = 0,
@@ -18,7 +23,7 @@ typedef enum {
 } BoardFeedbackStatus;
 
 typedef struct {
-    uint32_t buzzer_enable; /* 0 mutes status beeps; power-on melody is unchanged. */
+    uint32_t buzzer_enable; /* Runtime status-beep switch when buzzer support is enabled. */
     BoardFeedbackStatus status;
     uint32_t ready_missing_mask; /* ROBOT_READY_* bits, only during leg preparation. */
     uint32_t flash_count; /* 1/2/3 for the three warning groups; otherwise 0. */

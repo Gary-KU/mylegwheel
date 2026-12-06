@@ -109,6 +109,7 @@ int main(void)
   /* USER CODE BEGIN Init */
   /* 缓存 Flash 指令以减少取指等待；数据缓存保持原设置。 */
   SCB_EnableICache();
+  
   /* USER CODE END Init */
 
   /* Configure the system clock */

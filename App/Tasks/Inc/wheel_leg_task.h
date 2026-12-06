@@ -79,7 +79,8 @@ typedef enum {
 } RobotStartupPhase;
 enum {
     ROBOT_READY_GAP = 1U, ROBOT_READY_LENGTH = 2U, ROBOT_READY_POSE = 4U,
-    ROBOT_READY_SPEED = 8U, ROBOT_READY_SUPPORT = 16U, ROBOT_READY_ALL = 31U
+    ROBOT_READY_SPEED = 8U, ROBOT_READY_SUPPORT = 16U, ROBOT_READY_ALL = 31U,
+    ROBOT_READY_WHEELS_STOPPED = 32U
 };
 typedef struct {
     uint32_t enable, status; /* 0 off, 1 queued, 2 feedback, 3 parameters, 4 TX,
@@ -153,6 +154,7 @@ typedef struct {
     float sync_raw_torque_nm[2]; /* Original slew-limited differential command. */
     float sync_priority_scale; /* 0..1 common scale, applied to BOTH sync commands. */
     uint32_t sync_priority_active; /* Allocation/release currently weakens nonzero sync. */
+    float target_applied_m; /* Effective shared length target; zero with outputs off. */
 } DualHoldDebug;
 extern volatile DualHoldDebug g_dual_hold;
 /* 高度速度PI实际使用的力偏置，单位N；只读诊断，OFF/故障清零。 */
@@ -224,6 +226,7 @@ typedef struct {
     uint32_t yaw_integral_blocked; /* Cap, slew or wheel headroom blocks growth. */
 } RobotMotionDebug;
 extern volatile RobotMotionDebug g_robot_motion;
+extern volatile uint16_t g_robot_raw_ch4; /* Snapshot consumed by the height controller. */
 typedef struct {
     uint32_t enable, status; /* 0 off, 1 queued, 2 IMU/timing, 3 parameters, 4 TX, 5 TX disabled, 6 zeroing. */
     float leg_length_m, scale, wheel_limit_mv;

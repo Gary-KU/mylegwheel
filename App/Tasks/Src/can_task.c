@@ -317,8 +317,15 @@ static void CAN_ProcessFeedback(const FDCAN_RxHeaderTypeDef *header,
     if (header->Identifier < 0x101U || header->Identifier > 0x108U) {
 #if MYLEGWHEEL_A1_CURRENT
         taskENTER_CRITICAL();
-        uint32_t accepted = length == 8U && epoch == receive_epoch &&
-            !CAN_CommunicationBlocked() && MotorFoc_OnFrame(header->Identifier,data,now);
+        uint32_t accepted=0U;
+        if(epoch == receive_epoch && !CAN_CommunicationBlocked()) {
+            if(length == 8U) accepted=MotorFoc_OnFrame(header->Identifier,data,now);
+#if MOTOR_FOC_GROUP_CURRENT
+            if(length == 7U) accepted=MotorFoc_OnGroupFast(header->Identifier,data,now,
+                                                              (uint16_t)header->RxTimestamp);
+#endif
+            if(length == 6U) accepted=MotorFoc_OnCompactFast(header->Identifier,data,now);
+        }
         taskEXIT_CRITICAL();
         if(accepted) {
             ++g_motor_can.decoded_frames;
@@ -409,6 +416,11 @@ static void CAN_Rx_Task(void *argument)
     uint8_t data[64];
     uint32_t status_tick = HAL_GetTick();
     (void)argument;
+#if MYLEGWHEEL_A1_CURRENT && MOTOR_FOC_GROUP_CURRENT
+    if (HAL_FDCAN_ConfigTimestampCounter(&hfdcan1, FDCAN_TIMESTAMP_PRESC_1)!=HAL_OK ||
+        HAL_FDCAN_EnableTimestampCounter(&hfdcan1, FDCAN_TIMESTAMP_INTERNAL)!=HAL_OK)
+        Error_Handler();
+#endif
     if (HAL_FDCAN_ActivateNotification(&hfdcan1,
         CAN_RX_INTERRUPTS | CAN_ERROR_INTERRUPTS, 0U) != HAL_OK ||
         HAL_FDCAN_Start(&hfdcan1) != HAL_OK) {

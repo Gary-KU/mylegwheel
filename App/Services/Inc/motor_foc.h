@@ -143,6 +143,22 @@ extern volatile MotorFocDqTraceDebug g_motor_foc_dq_trace;
 void MotorFoc_Init(void);
 /* RX task only. Returns one if the frame belongs to a configured A1 node. */
 uint32_t MotorFoc_OnFrame(uint32_t id, const uint8_t data[8], uint32_t now);
+#if MOTOR_FOC_GROUP_CURRENT
+typedef struct {
+    uint32_t received, first_ms, last_ms, max_gap_ms;
+    uint32_t applied, applied_gaps, last_applied_sequence;
+} MotorFocGroupStats;
+extern volatile MotorFocGroupStats g_motor_foc_group_stats[8];
+uint32_t MotorFoc_OnGroupFast(uint32_t id, const uint8_t data[7], uint32_t now,
+                              uint16_t reference_timestamp);
+#endif
+uint32_t MotorFoc_OnCompactFast(uint32_t id, const uint8_t data[6], uint32_t now);
+
+typedef struct {
+    uint32_t received, missing, duplicate_or_old;
+} MotorFocCompactRx;
+/* Per-node short-gap telemetry, indexed by CAN ID minus one. */
+extern volatile MotorFocCompactRx g_motor_foc_compact_rx[8];
 /* ISR-safe invalidation; no CAN TX and no floating-point work. */
 void MotorFoc_InvalidateFromISR(void);
 void MotorFoc_OnTransportDown(void); /* task only: discard all motion/maintenance intents */

@@ -110,7 +110,7 @@ int HAL_FDCAN_AddMessageToTxFifoQ(FDCAN_HandleTypeDef *h,const FDCAN_TxHeaderTyp
   ++calibration_save_tx;saved_calibration[i]=1;saved_direction[i]=sensor_direction[i];saved_zero_mrad[i]=1000+10*i;
  }
  else if(d[1]==0x11) {
-  assert(mode[i]==0 && !(flags[i]&1U) && (d[3]==3 || d[3]==5));
+  assert(mode[i]==0 && !(flags[i]&1U) && d[3]>=3 && d[3]<=5);
   for(unsigned j=0;j<8;++j)if(MOTOR_FOC_NODE_MASK&(1U<<j))
    assert(mode[j]!=2 && mode[j]!=3 && !(flags[j]&1U));
   ++parameter_write_tx;
@@ -118,8 +118,12 @@ int HAL_FDCAN_AddMessageToTxFifoQ(FDCAN_HandleTypeDef *h,const FDCAN_TxHeaderTyp
   if(d[3]==3) {
    assert(requested==MOTOR_FOC_FIXED_IQ_LIMIT_A && requested>=.01f && requested<=3.3f);
    individual_iq_limit[i]=requested;++limit_write_tx[i];
+  } else if(d[3]==4) {
+   assert((MOTOR_FOC_JOINT_NODE_MASK&(1U<<i)) && requested==MOTOR_FOC_JOINT_VOLTAGE_LIMIT_MAX_V);
+   assert(individual_voltage[i]>requested);
+   individual_voltage[i]=requested;
   } else {
-   assert(requested>=.01f && requested<=10);remote_slew=requested;individual_slew[i]=requested;
+   assert(requested>=.01f && requested<=MOTOR_FOC_IQ_SLEW_MAX_A_PER_S);remote_slew=requested;individual_slew[i]=requested;
   }
  }
  else assert(d[1]==7 || d[1]==0x10);
@@ -228,11 +232,11 @@ static void check_dq_trace_current_session(void) {
  assert(cycle(torque,0x44U));
  assert(g_motor_foc_dq_trace.count==1);
  assert(fabsf(g_motor_foc_dq_trace.rows[0].requested_iq_a[2]+2)<1e-6f &&
-        fabsf(g_motor_foc_dq_trace.rows[0].requested_iq_a[5]-2)<1e-6f);
+        fabsf(g_motor_foc_dq_trace.rows[0].requested_iq_a[5]+2)<1e-6f);
  MotorFoc_StopAll();unsigned sequence=g_motor_foc_dq_trace.sequence;
  idle_ready();assert(g_motor_foc_dq_trace.count==1 && g_motor_foc_dq_trace.sequence==sequence);
  /* Real asynchronous pages keep their own ages. Neither they nor the old
-  * +/-2A cached commands are this new run's freshly queued torque request. */
+  * saturated 2A cached commands are this new run's freshly queued torque request. */
  uint8_t page[8]={0xa1,0,0,0,0,0,0,0};
  put16(page+2,-125);put16(page+4,700);put16(page+6,1500);
  assert(MotorFoc_OnFrame(0x583,page,now-25U));
@@ -243,9 +247,9 @@ static void check_dq_trace_current_session(void) {
  const volatile MotorFocDqTraceRow *row=&g_motor_foc_dq_trace.rows[0];
  assert(row->tick_ms==now && row->active_mask==0x44U);
  assert(fabsf(row->requested_iq_a[2]+.25f)<1e-6f &&
-        fabsf(row->requested_iq_a[5]-.35f)<1e-6f);
+        fabsf(row->requested_iq_a[5]+.35f)<1e-6f);
  assert(row->requested_iq_a[2]==g_motor_foc.node[2].requested_iq_a &&
-        g_motor_foc_command_timing[2].count==1 && iq_ma[2]==-250 && iq_ma[6]==350);
+        g_motor_foc_command_timing[2].count==1 && iq_ma[2]==-250 && iq_ma[6]==-350);
  assert(isnan(row->requested_iq_a[0]) && isnan(row->requested_iq_a[3]));
  assert(row->page_age_ms[2][0]==30 && row->page_age_ms[2][1]==20);
  assert(fabsf(row->reference_iq_a[2]-.7f)<1e-6f &&
@@ -264,7 +268,7 @@ static void check_dq_trace_current_session(void) {
  idle_ready();calibrate();torque[2]=.02f;torque[6]=.04f;
  assert(cycle(torque,0x44U));row=&g_motor_foc_dq_trace.rows[0];
  assert(g_motor_foc_dq_trace.count==1 && g_motor_foc_dq_trace.sequence==sequence+2);
- assert(fabsf(row->requested_iq_a[2]+.4f)<1e-6f && fabsf(row->requested_iq_a[5]-.4f)<1e-6f);
+ assert(fabsf(row->requested_iq_a[2]+.4f)<1e-6f && fabsf(row->requested_iq_a[5]+.4f)<1e-6f);
  assert(g_motor_foc.node[2].epoch==g_motor_foc.transport_epoch);
  MotorFoc_StopAll();idle_ready();
  puts("PASS: DQ first row follows this run's successful IQ enqueue, excludes inactive/stale epoch caches, retains page ages and STOP ring, skips rejection/TX failure");
@@ -293,7 +297,7 @@ static void check_current_schedule_phase(void) {
    assert(g_motor_foc_command_timing[2].count==step+1U &&
           g_motor_foc_command_timing[6].count==step+1U);
    assert(abs(iq_ma[2]+(200+20*(int)step))<=1 &&
-          abs(iq_ma[6]-(200+10*(int)step))<=1);
+          abs(iq_ma[6]+(200+10*(int)step))<=1);
    assert(MotorFoc_Service(torque,0x44U) && iq_tx==before+2U);
    /* Same-tick calls cannot replay the newly sent command. */
   }
@@ -554,7 +558,50 @@ static void fixed_three_amp_limits(void) {
  assert(parameter_write_tx==before_writes && individual_iq_limit[0]==3);
  puts("PASS: only configured3A param3 and bounded param5 writes are allowed; voltage/gains and other current ceilings stay excluded");
 }
+
+static void compact_frame(unsigned angle,int speed,int iq,unsigned sequence) {
+ uint32_t lo=(angle&4095U)|(((uint32_t)speed&32767U)<<12)|(((uint32_t)iq&31U)<<27);
+ uint8_t d[6]={(uint8_t)lo,(uint8_t)(lo>>8),(uint8_t)(lo>>16),(uint8_t)(lo>>24),
+               (uint8_t)(((uint32_t)iq&8191U)>>5),(uint8_t)sequence};
+ assert(MotorFoc_OnCompactFast(0x743,d,now));
+}
+static void compact_trace(unsigned mrad) {
+ uint8_t d[8]={0xa1,2,0,0,0,0,0,0};
+ put16(d+2,(int)mrad);
+ assert(MotorFoc_OnFrame(0x583,d,now));
+}
+static void compact_feedback(void) {
+ MotorFeedback f;
+ for(unsigned reverse=0;reverse<2;reverse++) {
+  MotorFoc_Init();now=100;emit_fast=0;
+  uint8_t status[8]={0xa1,0,0x3e,0,0,0,0,0}, diagnostic[8]={0xa1};
+  assert(MotorFoc_OnFrame(0x183,status,now));
+  assert(MotorFoc_OnFrame(0x283,diagnostic,now));
+  compact_frame(0,0,0,251);compact_trace(0); /* A stationary angle at zero is ambiguous. */
+  now++;compact_frame(1024,0,0,252);assert(!MotorFoc_GetFeedback(3,&f));
+  compact_trace(reverse?4712:1571);
+  now++;compact_frame(1024,0,0,253);assert(!MotorFoc_GetFeedback(3,&f));
+  compact_trace(reverse?4712:1571);
+  now++;compact_frame(1024,-225,-2145,254);
+  assert(MotorFoc_GetFeedback(3,&f));
+  assert(fabsf(f.angle_rad-(reverse?4.712389f:1.570796f))<.0001f);
+  assert(fabsf(f.speed_rad_s+4.5f)<.0001f);
+  assert(fabsf(g_motor_foc.node[2].fast_iq_a+2.145f)<.0001f);
+  assert(f.rx_count==1);
+  now++;compact_frame(1000,0,0,254);assert(MotorFoc_GetFeedback(3,&f) && f.age_ms==1);
+  compact_frame(1024,0,0,255);
+  now++;compact_frame(1024,0,0,1);
+  assert(g_motor_foc_compact_rx[2].missing==1 && g_motor_foc_compact_rx[2].duplicate_or_old==1);
+  now++;compact_frame(1024,-16384,0,2);assert(!MotorFoc_GetFeedback(3,&f));
+  now++;compact_frame(1024,0,0,3);assert(!MotorFoc_GetFeedback(3,&f));
+  MotorFoc_InvalidateFromISR();
+  now++;feed(2,0);compact_frame(1024,0,0,4);assert(!MotorFoc_GetFeedback(3,&f));
+ }
+ emit_fast=1;
+}
+
 int main(void) {
+ compact_feedback();
  hfdcan1.Instance=&hw;
  if(MOTOR_FOC_FIXED_IQ_LIMIT_A>0) {fixed_three_amp_limits();return 0;}
  if (!(MOTOR_FOC_OUTPUT_ENABLE_MASK&0x44U)) {
@@ -628,7 +675,7 @@ int main(void) {
  calibrate();g_motor_foc.calibration[2].minimum_iq_slew_a_per_s=2;
  assert(!cycle(torque,0x44));assert(iq_tx==0);idle_ready();calibrate();
  for(unsigned k=0;k<650;++k) assert(cycle(torque,0x44));
- assert(iq_ma[2]==-400 && iq_ma[6]==200);assert(wraps[2]>0 && wraps[6]>0);
+ assert(iq_ma[2]==-400 && iq_ma[6]==-200);assert(wraps[2]>0 && wraps[6]>0);
  /* An external STOP must revoke our old target rather than re-enable it. */
  mode[2]=0;flags[2]&=~1U;unsigned external_stop_iq=iq_tx;
  assert(!cycle(torque,0x44));assert(iq_tx==external_stop_iq);idle_ready();calibrate();
@@ -636,7 +683,7 @@ int main(void) {
  g_motor_foc.calibration[2].kt_nm_per_a=1e-44f;unsigned before_nonfinite=iq_tx;
  assert(!cycle(torque,0x44));assert(iq_tx==before_nonfinite);idle_ready();calibrate();
  assert(fabsf(MotorCommand_CurrentForTorque(3,.02f)+.4f)<1e-6f);
- assert(fabsf(MotorCommand_CurrentForTorque(7,.02f)-.2f)<1e-6f);
+ assert(fabsf(MotorCommand_CurrentForTorque(7,.02f)+.2f)<1e-6f);
  MotorFeedback f;assert(MotorFoc_GetFeedback(3,&f));assert(f.protocol_a1 && fabsf(f.speed_rad_s+1.234f)<1e-6f);
  /* Deliberately disagree: STATUS must never override fresh wheel FAST.
   * Fresh health pages cannot mask stale or malformed control kinematics. */
@@ -677,7 +724,7 @@ int main(void) {
  /* Supply/remote cap is confirmed by readback, never silently raised. */
  g_motor_foc.calibration[2].current_limit_a=.25f;
  for(unsigned k=0;k<4;++k)cycle(torque,0x44);
- assert(iq_ma[2]==-250 && iq_ma[6]==200);
+ assert(iq_ma[2]==-250 && iq_ma[6]==-200);
  idle_ready();
  /* A board's request ceiling is independent of the host's physical 1 A cap. */
  g_motor_foc.calibration[2].current_limit_a=1.0f;
@@ -729,7 +776,7 @@ int main(void) {
   assert(MotorFoc_TorqueLimitNm(3)==0.0f && iq_tx==no_current);
  }
  remote_iq_limit=1.0f;MotorFoc_StopAll();idle_ready();calibrate();
- /* Only wheels3/7 may advertise7.2V. Capability never raises the2A ceiling. */
+ /* Wheels3/7 retain7.2V. A joint reporting7.2V must confirm its lower ceiling. */
  remote_iq_limit=3.3f;
  individual_voltage[2]=individual_voltage[6]=MOTOR_FOC_WHEEL_VOLTAGE_LIMIT_MAX_V;
  MotorFoc_StopAll();idle_ready();calibrate();
@@ -746,9 +793,13 @@ int main(void) {
   individual_voltage[slot]=MOTOR_FOC_WHEEL_VOLTAGE_LIMIT_MAX_V;MotorFoc_StopAll();idle_ready();
  }
  if(MOTOR_FOC_NODE_MASK&1U) {
-  individual_voltage[0]=5.001f;MotorFoc_StopAll();unsigned prior=iq_tx;
+  individual_voltage[0]=MOTOR_FOC_WHEEL_VOLTAGE_LIMIT_MAX_V+.001f;MotorFoc_StopAll();unsigned prior=iq_tx;
   for(unsigned k=0;k<100;++k)cycle(NULL,0);
   assert(!g_motor_foc.node[0].voltage_verified && iq_tx==prior);
+  individual_voltage[0]=MOTOR_FOC_WHEEL_VOLTAGE_LIMIT_MAX_V;MotorFoc_StopAll();idle_ready();
+  assert(g_motor_foc.node[0].voltage_verified && iq_tx==prior);
+  assert(individual_voltage[0]==MOTOR_FOC_JOINT_VOLTAGE_LIMIT_MAX_V &&
+         g_motor_foc.node[0].remote_voltage_limit_v==MOTOR_FOC_JOINT_VOLTAGE_LIMIT_MAX_V);
   individual_voltage[0]=0;MotorFoc_StopAll();idle_ready();
  }
  individual_voltage[2]=individual_voltage[6]=0;remote_iq_limit=1;MotorFoc_StopAll();idle_ready();
@@ -868,6 +919,14 @@ int main(void) {
  g_motor_foc.debug_request_mask=1U<<2;
  unsigned before_debug=iq_tx;for(unsigned k=0;k<30;++k)cycle(NULL,0);
  assert(iq_tx>before_debug && iq_ma[2]==-100 && mode[2]==0);
+ idle_ready();
+ g_motor_foc.debug_current_ma[2]=100;g_motor_foc.debug_duration_ms[2]=100;
+ g_motor_foc.debug_request_mask=1U<<2;
+ unsigned before_diagnostic_gap=iq_tx;
+ g_motor_foc.node[2].diagnostic_ms=now-50U;
+ assert(MotorFoc_Service(NULL,0) && iq_tx>before_diagnostic_gap && mode[2]==3);
+ ++now;
+ assert(MotorFoc_Service(NULL,0) && mode[2]==0);
  for(int test_ma=-301;test_ma<=301;test_ma+=(test_ma==-301?1:test_ma==-300?600:1)) {
   idle_ready();unsigned prior=iq_tx;
   g_motor_foc.debug_current_ma[2]=test_ma;g_motor_foc.debug_duration_ms[2]=100;

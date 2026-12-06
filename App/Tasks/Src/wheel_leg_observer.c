@@ -20,8 +20,9 @@
 #define FEEDBACK_MAX_SKEW_MS 5U
 #define DEG_TO_RAD 0.017453292519943295f
 
-static uint32_t last_update;
-static uint8_t initialized;
+static uint32_t last_update, last_control_update;
+static uint8_t initialized, control_initialized;
+volatile WheelLegObservationTiming g_wheel_leg_observation_timing;
 static float position[2], previous_speed[2];
 static uint8_t previous_valid[2];
 static float previous_leg_length[2];
@@ -45,13 +46,14 @@ void WheelLeg_LatchFeedbackFailure(const WheelLegDebug *out)
 #endif
 }
 
-static void preview_control(WheelLegDebug *out)
+static void preview_control(WheelLegDebug *out, uint32_t control_tick)
 {
     const float direction[2] = {WHEEL_LEFT_DIRECTION, WHEEL_RIGHT_DIRECTION};
     out->body_pitch_rate_rad_s = BODY_PITCH_DIRECTION * out->gyro_rad_s[BODY_PITCH_AXIS];
     for (unsigned side = 0U; side < 2U; ++side) {
-        for (unsigned i = 0U; i < 6U; ++i)
-            out->reference[side][i] = g_wheel_leg_reference[side][i];
+        if (control_tick)
+            for (unsigned i = 0U; i < 6U; ++i)
+                out->reference[side][i] = g_wheel_leg_reference[side][i];
         if (!out->imu_valid || !out->leg_valid[side] || !out->wheel_valid[side]) {
             previous_valid[side] = 0U;
             continue;
@@ -80,8 +82,9 @@ static void preview_control(WheelLegDebug *out)
         previous_speed[side] = state[3];
         previous_valid[side] = 1U;
         out->state_valid[side] = 1U;
-        out->lqr_valid[side] = (uint32_t)lqr_control(out->leg[side].length, state,
-                                                   out->reference[side], out->lqr_torque_nm[side]);
+        if (control_tick)
+            out->lqr_valid[side] = (uint32_t)lqr_control(out->leg[side].length, state,
+                                                       out->reference[side], out->lqr_torque_nm[side]);
     }
 }
 
@@ -116,7 +119,13 @@ static int motor_valid(const MotorFeedback *f, const MotorFeedbackHealth *health
 static uint32_t feedback(MotorFeedback joint[4], MotorFeedback wheel[2])
 {
     const uint8_t wheel_id[2] = {WHEEL_LEFT_CAN_ID, WHEEL_RIGHT_CAN_ID};
+#if MYLEGWHEEL_A1_CURRENT && MOTOR_FOC_GROUP_CURRENT
+    /* The CAN task must be able to service a TX reference between nodes.
+     * Each backend already snapshots its own state under a short lock. */
+    const uint32_t epoch = g_motor_foc.transport_epoch;
+#else
     taskENTER_CRITICAL();
+#endif
     for (unsigned i = 0U; i < 4U; ++i) {
         joint[i].online = MotorCAN_GetFeedbackWithHealth((uint8_t)g_joint_calibration[i].motor_id,
                                                        &joint[i],&feedback_health[i]);
@@ -124,12 +133,27 @@ static uint32_t feedback(MotorFeedback joint[4], MotorFeedback wheel[2])
     for (unsigned i = 0U; i < 2U; ++i) {
         wheel[i].online = MotorCAN_GetFeedbackWithHealth(wheel_id[i], &wheel[i],&feedback_health[4U+i]);
     }
-    uint32_t now=HAL_GetTick();
+#if MYLEGWHEEL_A1_CURRENT && MOTOR_FOC_GROUP_CURRENT
+    taskENTER_CRITICAL();
+    const uint32_t now = HAL_GetTick();
+    const uint32_t reject = (epoch != g_motor_foc.transport_epoch ? MOTOR_FEEDBACK_REJECT_EPOCH : 0U) |
+        (CAN_CommunicationBlocked() ? MOTOR_FEEDBACK_REJECT_COMMUNICATION : 0U);
+    taskEXIT_CRITICAL();
+    /* Never use a mixed pre/post-recovery snapshot. Pair selection continues
+     * to enforce the existing per-side timestamp skew and freshness limits. */
+    if (reject) {
+        for (unsigned i = 0; i < 4U; ++i) joint[i].online = 0U;
+        for (unsigned i = 0; i < 2U; ++i) wheel[i].online = 0U;
+        for (unsigned i = 0; i < 6U; ++i) feedback_health[i].reject_mask |= reject;
+    }
+#else
+    const uint32_t now = HAL_GetTick();
+    taskEXIT_CRITICAL();
+#endif
     for(unsigned i=0;i<4U;++i) if(joint[i].protocol_a1)
         joint[i].age_ms=now-joint[i].last_rx_ms;
     for(unsigned i=0;i<2U;++i) if(wheel[i].protocol_a1)
         wheel[i].age_ms=now-wheel[i].last_rx_ms;
-    taskEXIT_CRITICAL();
     return now;
 }
 
@@ -205,9 +229,10 @@ static uint32_t feedback_pair(const MotorFeedback *front,const MotorFeedback *re
     return 1U;
 }
 
-void WheelLeg_Observe(WheelLegDebug *out)
+static void observe(WheelLegDebug *out, uint32_t control_tick)
 {
-    if (!out) return;
+    const uint32_t tick_ms = HAL_GetTick();
+    if (!control_tick && initialized && tick_ms == last_update) return;
     pending_feedback_health.valid=0U;
     *out = (WheelLegDebug){0};
     MotorFeedback joint[4], wheel[2];
@@ -215,15 +240,30 @@ void WheelLeg_Observe(WheelLegDebug *out)
     ImuSample imu;
     out->updates = g_wheel_leg.updates + 1U;
     out->stack_free_min_bytes = g_wheel_leg.stack_free_min_bytes;
-    out->tick_ms = HAL_GetTick();
-    out->period_ms = initialized ? out->tick_ms - last_update : WHEEL_LEG_CONTROL_PERIOD_MS;
-    initialized = 1U;
-    last_update = out->tick_ms;
+    out->tick_ms = tick_ms;
+    out->period_ms = initialized ? tick_ms - last_update : WHEEL_LEG_CONTROL_PERIOD_MS;
+    uint32_t control_period_ms = WHEEL_LEG_CONTROL_PERIOD_MS;
+    if (control_tick) {
+        if (control_initialized) control_period_ms = tick_ms - last_control_update;
+        last_control_update = tick_ms;
+        control_initialized = 1U;
+    }
+    volatile WheelLegObservationTiming *timing = &g_wheel_leg_observation_timing;
+    if (!timing->samples) timing->first_ms = tick_ms;
+    else if (tick_ms - timing->last_ms > timing->max_gap_ms)
+        timing->max_gap_ms = tick_ms - timing->last_ms;
+    timing->last_ms = tick_ms;
+    ++timing->samples;
     out->status = WHEEL_LEG_WAIT_FEEDBACK;
-    if (out->period_ms == 0U || out->period_ms > 2U * WHEEL_LEG_CONTROL_PERIOD_MS) {
+    if (out->period_ms > WHEEL_LEG_MAX_UPDATE_GAP_MS ||
+        !control_period_ms || control_period_ms > WHEEL_LEG_MAX_UPDATE_GAP_MS) {
         out->status = WHEEL_LEG_BAD_TIMING;
         goto publish;
     }
+    /* HAL and RTOS ticks can put an intermediate observation and a due
+     * control cycle in the same millisecond. Read fresh inputs with zero
+     * estimator dt while retaining the separately validated control dt. */
+    if (!out->period_ms) ++timing->coincident_control_samples;
     if (IMU_GetSample(&imu) && isfinite(imu.attitude_deg[BODY_PITCH_AXIS]) &&
         isfinite(imu.gyro_rad_s[0]) && isfinite(imu.gyro_rad_s[1]) && isfinite(imu.gyro_rad_s[2])) {
         out->imu_valid = 1U;
@@ -300,9 +340,14 @@ void WheelLeg_Observe(WheelLegDebug *out)
                      valid != 0U ? WHEEL_LEG_OBSERVE_PARTIAL : WHEEL_LEG_WAIT_FEEDBACK;
     }
 publish:
-    /* 无效样本也更新观测历史；调用方继续执行停机路径。 */
+    /* A partial intermediate read leaves the last coherent state untouched.
+     * The control read still invalidates history and uses the existing stop path. */
+    if (out->status == WHEEL_LEG_OBSERVE) ++timing->valid_samples;
+    else if (!control_tick) return;
+    initialized = 1U;
+    last_update = tick_ms;
     for (unsigned side=0;side<2;++side) {
-        if (out->leg_valid[side] && previous_leg_length_valid[side]) {
+        if (out->period_ms && out->leg_valid[side] && previous_leg_length_valid[side]) {
             float speed=(out->leg[side].length-previous_leg_length[side])/
                         ((float)out->period_ms*.001f);
             if (isfinite(speed)) {
@@ -313,5 +358,19 @@ publish:
         previous_leg_length_valid[side]=(uint8_t)out->leg_valid[side];
         previous_leg_length[side]=out->leg[side].length;
     }
-    preview_control(out);
+    preview_control(out, control_tick);
+    /* Estimation used the observation interval. The controller, its slew
+     * limits and the recorder continue to use the actual output interval. */
+    if (control_tick) out->period_ms = control_period_ms;
+}
+
+void WheelLeg_Observe(WheelLegDebug *out)
+{
+    if (out) observe(out, 1U);
+}
+
+void WheelLeg_ObserveBetweenControls(void)
+{
+    WheelLegDebug out;
+    observe(&out, 0U);
 }

@@ -19,10 +19,30 @@
 #error Leg calibration must inhibit wheel motion
 #endif
 #define MOTOR_FOC_STATUS_TIMEOUT_MS 40U
+#define MOTOR_FOC_DIAGNOSTIC_TIMEOUT_MS 50U
 #define MOTOR_FOC_ANGLE_TIMEOUT_MS 70U /* page2 is only sent every 30 ms. */
 #define MOTOR_FOC_FAST_TIMEOUT_MS 10U /* 0x700+ID: angle+speed at 200 Hz. */
 #define MOTOR_FOC_ACK_TIMEOUT_MS 40U
-#define MOTOR_FOC_COMMAND_PERIOD_MS 5U /* Match the 5ms DLQR/robot task and FAST feedback. */
+#ifndef MOTOR_FOC_GROUP_CURRENT
+#define MOTOR_FOC_GROUP_CURRENT 0
+#endif
+#if MOTOR_FOC_GROUP_CURRENT
+#define MOTOR_FOC_COMMAND_PERIOD_MS 2U
+#define MOTOR_FOC_GROUP_PROGRESS_TIMEOUT_MS 12U
+#if (MOTOR_FOC_NODE_MASK & ~0x77U) != 0U
+#error Group current supports motor IDs 1, 2, 3, 5, 6 and 7
+#endif
+#else
+#define MOTOR_FOC_COMMAND_PERIOD_MS 5U
+#endif
+/* Torque targets and the independent CAN group release use separate periods. */
+#if defined(MOTOR_FOC_GROUP_BENCH) && MOTOR_FOC_GROUP_BENCH
+#define MOTOR_FOC_TARGET_PERIOD_MS 2U
+#elif MYLEGWHEEL_A1_CURRENT && MOTOR_FOC_GROUP_CURRENT
+#define MOTOR_FOC_TARGET_PERIOD_MS 3U
+#else
+#define MOTOR_FOC_TARGET_PERIOD_MS 5U
+#endif
 #define MOTOR_FOC_STOP_PERIOD_MS 100U
 #ifndef MOTOR_FOC_CURRENT_HARD_LIMIT_A
 #define MOTOR_FOC_CURRENT_HARD_LIMIT_A 3.0f /* User-requested wheel limit. */
@@ -38,6 +58,7 @@
 /* Wheel2808 candidate permits7.2V; its18kHz/0..89% sampling profile
  * still clamps the physical vector near7.194V at14V. Joint drivers remain5V. */
 #define MOTOR_FOC_WHEEL_VOLTAGE_LIMIT_MAX_V 7.2f
+#define MOTOR_FOC_JOINT_VOLTAGE_LIMIT_MAX_V 5.0f
 /* The supported driver alignment lasts 4 s. Keep its 50 ms refresh and
  * allow completion plus transport margin; a timeout still sends STOP.
  */
@@ -73,8 +94,9 @@
 #endif
 /* Fixed execution setting, restored under STOP after each driver restart.
  * This is not a LQR tuning knob. Zero is reserved for legacy host fixtures. */
+#define MOTOR_FOC_IQ_SLEW_MAX_A_PER_S 30.0f
 #ifndef MOTOR_FOC_FIXED_IQ_SLEW_A_PER_S
-#define MOTOR_FOC_FIXED_IQ_SLEW_A_PER_S 10.0f
+#define MOTOR_FOC_FIXED_IQ_SLEW_A_PER_S 30.0f
 #endif
 #define MOTOR_FOC_COMMISSIONED_MIN_IQ_SLEW_A_PER_S \
     (MOTOR_FOC_FIXED_IQ_SLEW_A_PER_S>0 ? MOTOR_FOC_FIXED_IQ_SLEW_A_PER_S : 1.0f)
@@ -83,7 +105,8 @@
 /* Wheels3/7: 2808, 7 pole pairs. Kt above is only an estimate from KV;
  * user supplied a0.1N*m maximum-torque figure, not a measured0.07643N*m/A.
  * Software torque readouts must not be treated as measured shaft torque. */
-#define MOTOR_FOC_DEFAULT_DIRECTIONS {-1, -1, -1, 1, 1, 1, 1, 1}
+/* Torque-to-Iq polarity, in ID order. Airborne ID7 test: positive Iq rolls backward. */
+#define MOTOR_FOC_DEFAULT_DIRECTIONS {-1, -1, -1, 1, 1, 1, -1, 1}
 
 /* A1 mechanical angle is wrapped. Wheels use fresh speed feedback, while
  * joints require an independently confirmed absolute turn/zero reference.

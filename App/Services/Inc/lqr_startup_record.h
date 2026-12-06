@@ -6,7 +6,7 @@
 #include "motor_foc_config.h"
 
 #define LQR_RECORD_MAGIC 0x3152514cU /* LQR1 */
-#define LQR_RECORD_VERSION 5U
+#define LQR_RECORD_VERSION 6U
 #if defined(ROBOT_LEG_VOLTAGE_PROBE) && ROBOT_LEG_VOLTAGE_PROBE && ROBOT_LEG_PD_TEST_SIDE == 0
 #define LQR_RECORD_BUILD_ID 2026100718U /* Isolated left 2V/max2s direction probe. */
 #elif defined(ROBOT_LEG_VOLTAGE_PROBE) && ROBOT_LEG_VOLTAGE_PROBE && ROBOT_LEG_PD_TEST_SIDE == 1
@@ -21,13 +21,13 @@
 #elif ROBOT_CAPTURE_BUILD
 #define LQR_RECORD_BUILD_ID 2026111210U /* Supported1500ms capture;1206 control, failed integral OFF. */
 #elif ROBOT_NATIVE_LQR
-#define LQR_RECORD_BUILD_ID 2026111602U /* 1531 +0821 simple parking theta compensation; other gains/switches unchanged. */
+#define LQR_RECORD_BUILD_ID 2026112112U /* CH4 retains achieved extension through angle-split recovery. */
 #else
 #define LQR_RECORD_BUILD_ID 2026110801U /* Historical compensated control. */
 #endif
 #endif
 #define LQR_RECORD_COMMIT 0xc0dec0deU
-#define LQR_RECORD_ROWS 500U
+#define LQR_RECORD_ROWS 480U
 #ifndef LQR_RECORD_PERIOD_MS
 #if ROBOT_CAPTURE_BUILD
 #define LQR_RECORD_PERIOD_MS 5U /* 1.5s at200Hz plus2s stopped tail fits500 rows. */
@@ -94,7 +94,10 @@ typedef struct {
     uint32_t foc_faults[6];
     float support_requested_n[2], support_limit_n[2];
     uint32_t support_saturated[2], feedback_detail, feedback_motor_id, feedback_ms;
-} LqrRecordRow; /* V5: 512 bytes / 16 Flash words; V4 prefix remains 320 bytes.
+    uint32_t raw_ch4; /* UINT16_MAX when no usable input. */
+    float leg_target_applied_m; /* Effective target; zero after STOP. */
+    uint32_t reserved_v6[6]; /* Pad to whole Flash words. */
+} LqrRecordRow; /* V6: 544 bytes / 17 Flash words; the V5 prefix remains 512 bytes.
                  * Steering torque fields are nominal commands, not measured current.
                  * validity bits16..19 joint,
                  * bits20..21 position-derived length speed; original bits unchanged.

@@ -18,6 +18,8 @@ int LqrRecordStorage_Load(LqrRecordHeader *header)
         row_bytes=288U;capacity=896U;payload_offset=384U;configuration_bytes=256U;
     } else if(flash->header.version==4U) {
         row_bytes=320U;capacity=800U;payload_offset=384U;configuration_bytes=256U;
+    } else if(flash->header.version==5U) {
+        row_bytes=512U;capacity=500U;payload_offset=512U;configuration_bytes=384U;
     } else if(flash->header.version==LQR_RECORD_VERSION) {
         row_bytes=sizeof(LqrRecordRow);capacity=LQR_RECORD_ROWS;
         payload_offset=offsetof(LqrRecordData,rows);configuration_bytes=sizeof(LqrRecordConfiguration);

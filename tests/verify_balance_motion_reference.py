@@ -27,11 +27,20 @@ static const float dt = .005f;
 
 static void step(float x, float measured, float requested, float slewed) {
     float before = s.velocity_m_s;
+    float previous_x = s.position_reference_m;
+    float travel = x - s.previous_position_m;
+    int was_tracking = s.phase == BALANCE_MOTION_TRACKING && before != 0;
+    unsigned initialized = s.initialized;
     assert(BalanceMotionReference_Update(&s, &production, x, measured,
                                         requested, slewed, dt, &o));
     assert(isfinite(o.velocity_m_s) && isfinite(o.goal_m));
     assert(fabsf(o.velocity_m_s) <= production.max_speed_m_s + 1e-6f);
     assert(fabsf(o.velocity_m_s - before) <= production.brake_acceleration_m_s2 * dt + 1e-6f);
+    assert(isfinite(o.position_reference_m));
+    if (initialized) {
+        float window_motion = was_tracking && s.phase == BALANCE_MOTION_TRACKING ? fabsf(travel) : 0;
+        assert(fabsf(o.position_reference_m - previous_x) <= window_motion + production.max_speed_m_s * dt + 1e-6f);
+    }
 }
 static void reset(void) {
     BalanceMotionReference_Reset(&s);
@@ -52,9 +61,155 @@ static void settle(float x, float requested, float slewed) {
 static void zeroed(void) {
     assert(!s.initialized && s.velocity_m_s == 0 && s.goal_m == 0);
     assert(o.velocity_m_s == 0 && o.goal_m == 0 && !o.position_locked && !o.braking);
+    assert(s.position_reference_m == 0 && o.position_reference_m == 0);
+}
+
+static void check_position_path(int sign) {
+    cruise(sign);
+    float terminal = o.goal_m;
+    float coasting_x = terminal + sign * .35f;
+    assert(o.position_reference_m == terminal);
+    while (o.velocity_m_s != 0) {
+        step(coasting_x, sign * .22f, 0, 0);
+        assert(o.goal_m == terminal && o.braking);
+        assert(o.position_reference_m == terminal);
+    }
+    settle(coasting_x, 0, 0);
+    assert(o.position_reference_m == terminal && s.phase == BALANCE_MOTION_PARKED);
+    step(coasting_x, 0, -sign * .4f, -sign * .4f);
+    assert(fabsf(o.position_reference_m - terminal) <= production.max_speed_m_s*dt + 3e-7f);
+    assert(fabsf(o.goal_m - o.position_reference_m) > .30f);
+    /* Neutral while the new tracking window is still far away. Neither the
+     * new brake nor its measured-stop handover may snap the remaining gap. */
+    terminal = o.goal_m;
+    for (unsigned i = 0; i < 260; ++i) {
+        float delta = terminal - o.position_reference_m;
+        step(coasting_x, 0, 0, 0);
+        assert(o.goal_m == terminal);
+        assert(fabsf(terminal - o.position_reference_m) <= fabsf(delta));
+    }
+    assert(s.phase == BALANCE_MOTION_PARKED && o.position_reference_m == terminal);
+}
+
+static void check_moving_window(int sign) {
+    cruise(sign);
+    float x = 2.0f;
+    for (unsigned i = 0; i < 800; ++i) {
+        x += sign * .70f * dt;
+        step(x, sign * .70f, sign * .4f, sign * .4f);
+        assert(fabsf(x - o.position_reference_m) <= production.tracking_window_m + 1e-6f);
+    }
+}
+
+static void check_rolling_restart(int sign) {
+    reset();
+    const float goal = o.goal_m;
+    const float x = goal + sign * .20f;
+    /* Gen19 saw +.15m/s rolling before a forward request, and -.13m/s
+     * before a later forward request. Mirror both cases for reverse driving. */
+    step(x, sign * .15f, sign * .05f, sign * .037f);
+    assert(s.phase == BALANCE_MOTION_TRACKING && !o.braking && !o.position_locked);
+    assert(fabsf(o.velocity_m_s - sign * production.acceleration_m_s2 * dt) < 1e-7f);
+    assert(fabsf(o.goal_m - (x + o.velocity_m_s * dt)) < 3e-7f);
+    assert(fabsf(o.position_reference_m - goal) <= production.max_speed_m_s * dt + 3e-7f);
+    step(x + sign * .01f, sign * .15f, sign * .05f, sign * .05f);
+    assert(fabsf(o.goal_m - x) < .001f); /* Capture once. */
+
+    reset();
+    for (unsigned i = 0; i < 60; ++i) {
+        step(x, -sign * .13f, sign * .4f, sign * .4f);
+        assert(o.braking && o.velocity_m_s == 0 && o.goal_m == goal && s.quiet_s == 0);
+        assert(o.position_reference_m == goal);
+    }
+    /* Even a request now agreeing with the roll cannot bypass an active brake. */
+    step(x, -sign * .13f, -sign * .4f, -sign * .4f);
+    assert(o.braking && o.velocity_m_s == 0 && o.goal_m == goal);
+    for (unsigned i = 0; i < 29; ++i) {
+        step(x, 0, sign * .4f, sign * .4f);
+        assert(o.braking);
+    }
+    step(x, 0, sign * .4f, sign * .4f);
+    assert(s.phase == BALANCE_MOTION_TRACKING && o.velocity_m_s == 0 && o.goal_m == goal);
+
+    /* Preserve the old inclusive stop band on a fresh parked request. */
+    reset();
+    step(x, -sign * production.stop_speed_m_s, sign * .4f, sign * .4f);
+    assert(s.phase == BALANCE_MOTION_TRACKING && sign * o.velocity_m_s > 0);
+
+    /* Even a small stick command honors the configured maximum rolling speed. */
+    reset();
+    step(x, sign * production.max_speed_m_s, sign * .01f, sign * .01f);
+    assert(s.phase == BALANCE_MOTION_TRACKING && sign * o.velocity_m_s > 0);
+    reset();
+    step(x, sign * nextafterf(production.max_speed_m_s, INFINITY), sign * .01f, sign * .01f);
+    assert(o.braking && o.velocity_m_s == 0 && o.goal_m == goal);
+    step(x, sign * .15f, sign * .01f, sign * .01f);
+    assert(o.braking && o.velocity_m_s == 0);
+}
+
+static void check_neutral_resume(int sign, unsigned braking_ticks) {
+    cruise(sign);
+    const float goal = o.goal_m;
+    const float x = goal + sign * .14f;
+    for (unsigned i = 0; i < braking_ticks; ++i)
+        step(x, sign * .194f, 0, 0);
+    /* Below the accepted-intent threshold a tiny opposite value is neutral.
+     * A stale opposing upstream ramp cannot release a valid same-sign request. */
+    step(x, sign * .194f, -sign * BALANCE_MOTION_REFERENCE_EPSILON_M_S, 0);
+    step(x, sign * .194f, sign * .112f, -sign * .01f);
+    assert(o.braking && o.goal_m == goal);
+    float v = o.velocity_m_s, x_ref = o.position_reference_m;
+    step(x, sign * .194f, sign * .112f, sign * .112f);
+    assert(s.phase == BALANCE_MOTION_TRACKING && !o.braking && !o.position_locked);
+    assert(o.velocity_m_s == v && o.goal_m == goal && o.position_reference_m == x_ref);
+    step(x, sign * .194f, sign * .112f, sign * .112f);
+    float dv = BalanceMotionReference_Clamp(sign * .112f - v, production.acceleration_m_s2*dt);
+    assert(fabsf(o.velocity_m_s - (v + dv)) < 1e-7f);
+    assert(fabsf(o.position_reference_m - x_ref) <= production.max_speed_m_s*dt + 3e-7f);
+}
+
+static void check_committed_brakes(int sign) {
+    for (unsigned kind = 0; kind < 3; ++kind) {
+        cruise(sign);
+        const float goal = o.goal_m;
+        const float x = goal + sign * .14f;
+        step(x, sign * .194f, 0, 0);
+        /* One accepted reverse pulse, real rollback, or overspeed commits the
+         * brake even if the next frame again looks like aligned rolling. */
+        if (kind == 0)
+            step(x, sign * .194f, -sign * nextafterf(BALANCE_MOTION_REFERENCE_EPSILON_M_S, INFINITY),
+                 sign * .1f);
+        else if (kind == 1)
+            step(x, -sign * .13f, 0, 0);
+        else
+            step(x, sign * nextafterf(production.max_speed_m_s, INFINITY), 0, 0);
+        for (unsigned i = 0; i < 140; ++i) {
+            step(x, sign * .194f, sign * .112f, sign * .112f);
+            assert(o.braking && o.goal_m == goal);
+        }
+        assert(o.velocity_m_s == 0 && s.quiet_s == 0);
+        for (unsigned i = 0; i < 29; ++i) {
+            step(x, 0, sign * .112f, sign * .112f);
+            assert(o.braking && o.goal_m == goal);
+        }
+        step(x, 0, sign * .112f, sign * .112f);
+        assert(s.phase == BALANCE_MOTION_TRACKING && o.velocity_m_s == 0 && o.goal_m == goal);
+    }
 }
 
 int main(void) {
+    check_position_path(1);
+    check_position_path(-1);
+    puts("PASS: fixed reference on ordinary braking, continuous restart and interrupted handover in both directions");
+    check_moving_window(1);
+    check_moving_window(-1);
+    puts("PASS: sustained signed overspeed retains the original tracking window after handover");
+    for (int sign = -1; sign <= 1; sign += 2) {
+        check_neutral_resume(sign, 10);
+        check_neutral_resume(sign, 140);
+        check_committed_brakes(sign);
+    }
+    puts("PASS: neutral-only rolling resumption keeps the handover goal/velocity; reversal, rollback and overspeed retain dwell");
     /* A neutral request is authoritative even while the upstream ramp is
      * still forward. The parking goal is never rewritten by coasting. */
     cruise(1);
@@ -135,18 +290,13 @@ int main(void) {
     assert(s.phase == BALANCE_MOTION_PARKED && o.velocity_m_s == 0);
     puts("PASS: repeated reversals and cancellation use only current intent after stopping");
 
-    /* A new drive from PARKED explicitly captures once. Starting while
-     * already coasting still requires the measured-stop dwell. */
-    goal = o.goal_m;
-    step(6, .1f, .4f, .4f);
-    assert(o.braking && o.goal_m == goal && o.velocity_m_s == 0);
-    settle(6, .4f, .4f);
-    assert(s.phase == BALANCE_MOTION_TRACKING && o.goal_m == goal);
+    check_rolling_restart(1);
+    check_rolling_restart(-1);
     reset(); step(7, 0, .4f, .4f);
     assert(s.phase == BALANCE_MOTION_TRACKING && o.goal_m > 7 && o.goal_m < 7.001f);
     step(7.01f, 0, .4f, .4f);
     assert(o.goal_m < 7.001f); /* No per-frame recapture. */
-    puts("PASS: parked restart captures once; a coasting restart cannot bypass braking");
+    puts("PASS: parked restart joins aligned rolling through the speed limit; opposing roll and overspeed wait");
 
     /* OFF/permission loss is the caller's explicit Reset, independent of
      * the motion phase. A later ON cannot retain velocity or an old goal. */
@@ -184,9 +334,13 @@ int main(void) {
      * An excursion outside the speed threshold must restart the entire
      * dwell; the final qualifying tick retains zero and the frozen goal. */
     const BalanceMotionReferenceConfig deployed = {
-        ROBOT_MOTION_DEFAULT_FORWARD_M_S, BALANCE_MOTION_ACCELERATION_M_S2,
-        BALANCE_MOTION_BRAKE_ACCELERATION_M_S2, BALANCE_MOTION_STOP_SPEED_M_S,
-        BALANCE_MOTION_STOP_DWELL_S, ROBOT_MOTION_TRACK_WINDOW_M
+        .max_speed_m_s=ROBOT_MOTION_DEFAULT_FORWARD_M_S,
+        .acceleration_m_s2=BALANCE_MOTION_ACCELERATION_M_S2,
+        .brake_acceleration_m_s2=BALANCE_MOTION_BRAKE_ACCELERATION_M_S2,
+        .stop_speed_m_s=BALANCE_MOTION_STOP_SPEED_M_S,
+        .stop_dwell_s=BALANCE_MOTION_STOP_DWELL_S,
+        .tracking_window_m=ROBOT_MOTION_TRACK_WINDOW_M,
+        .resume_acceleration_m_s2=BALANCE_MOTION_RESUME_ACCELERATION_M_S2
     };
     unsigned dwell_frames=(unsigned)ceilf(deployed.stop_dwell_s/dt-1e-5f);
     assert(dwell_frames>0);
@@ -260,6 +414,10 @@ int main(void) {
     reset(); s.velocity_m_s = NAN;
     assert(!BalanceMotionReference_Update(&s, &production, 2, 0, 0, 0, dt, &o)); zeroed();
     reset(); s.goal_m = INFINITY;
+    assert(!BalanceMotionReference_Update(&s, &production, 2, 0, 0, 0, dt, &o)); zeroed();
+    reset(); s.position_reference_m = NAN;
+    assert(!BalanceMotionReference_Update(&s, &production, 2, 0, 0, 0, dt, &o)); zeroed();
+    reset(); s.previous_position_m = NAN;
     assert(!BalanceMotionReference_Update(&s, &production, 2, 0, 0, 0, dt, &o)); zeroed();
     reset(); s.phase = (BalanceMotionReferencePhase)9;
     assert(!BalanceMotionReference_Update(&s, &production, 2, 0, 0, 0, dt, &o)); zeroed();

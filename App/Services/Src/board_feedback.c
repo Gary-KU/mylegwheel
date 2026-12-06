@@ -29,7 +29,7 @@ static uint8_t led_frame[LED_BUFFER_BYTES]
     __attribute__((section(".led_dma"), aligned(32)));
 static TickType_t led_started;
 static uint32_t buzzer_counter_hz;
-volatile BoardFeedbackDebug g_board_feedback = {.buzzer_enable = 1U};
+volatile BoardFeedbackDebug g_board_feedback = {.buzzer_enable = BOARD_FEEDBACK_BUZZER_ENABLED};
 
 typedef struct {
     uint32_t remote_enable, remote_status, enable, status, phase, ready;
@@ -241,9 +241,12 @@ static void BoardFeedback_Task(void *argument)
     TickType_t state_tick = last;
     BoardFeedbackStatus shown=BOARD_FEEDBACK_BOOTING;
     uint32_t note_index = 0U;
-    uint16_t applied_frequency=startup_notes[0].frequency_hz;
+    uint16_t applied_frequency=0U;
     (void)argument;
-    Buzzer_SetFrequency(applied_frequency);
+    if (BOARD_FEEDBACK_BUZZER_ENABLED) {
+        applied_frequency=startup_notes[0].frequency_hz;
+        Buzzer_SetFrequency(applied_frequency);
+    }
     IMU_Task_Start();
     for (;;) {
         TickType_t now = xTaskGetTickCount();
@@ -261,19 +264,22 @@ static void BoardFeedback_Task(void *argument)
         g_board_feedback.flash_count=status>=BOARD_FEEDBACK_REMOTE_WAIT && status<=BOARD_FEEDBACK_FAULT ?
                                      (uint32_t)status : 0U;
         Feedback_Pattern(status,(uint32_t)(now-state_tick)*portTICK_PERIOD_MS,
-                         g_board_feedback.buzzer_enable,&red,&green,&blue,&frequency);
+                         BOARD_FEEDBACK_BUZZER_ENABLED && g_board_feedback.buzzer_enable,
+                         &red,&green,&blue,&frequency);
 
-        /* Catch up after preemption, so task delays cannot stretch the melody. */
-        while (startup_notes[note_index].duration_ms != 0U &&
-               (TickType_t)(now - note_tick) >= pdMS_TO_TICKS(startup_notes[note_index].duration_ms)) {
-            note_tick += pdMS_TO_TICKS(startup_notes[note_index].duration_ms);
-            ++note_index;
-            applied_frequency=startup_notes[note_index].frequency_hz;
-            Buzzer_SetFrequency(applied_frequency);
-        }
-        if (startup_notes[note_index].duration_ms==0U && frequency!=applied_frequency) {
-            applied_frequency=frequency;
-            Buzzer_SetFrequency(applied_frequency);
+        if (BOARD_FEEDBACK_BUZZER_ENABLED) {
+            /* Catch up after preemption, so task delays cannot stretch the melody. */
+            while (startup_notes[note_index].duration_ms != 0U &&
+                   (TickType_t)(now - note_tick) >= pdMS_TO_TICKS(startup_notes[note_index].duration_ms)) {
+                note_tick += pdMS_TO_TICKS(startup_notes[note_index].duration_ms);
+                ++note_index;
+                applied_frequency=startup_notes[note_index].frequency_hz;
+                Buzzer_SetFrequency(applied_frequency);
+            }
+            if (startup_notes[note_index].duration_ms==0U && frequency!=applied_frequency) {
+                applied_frequency=frequency;
+                Buzzer_SetFrequency(applied_frequency);
+            }
         }
         g_board_feedback.frequency_hz=applied_frequency;
         LED_Set(red, green, blue, now);

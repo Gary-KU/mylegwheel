@@ -15,6 +15,7 @@ ROW = struct.Struct('<6I27f6h4f')
 ROW_V3 = struct.Struct('<6I27f6h12f4H21fI')
 ROW_V4 = struct.Struct('<6I27f6h12f4H21fI8f')
 ROW_V5 = struct.Struct(ROW_V4.format+'24f18H6I4f5I')
+ROW_V6 = struct.Struct(ROW_V5.format+'If6I')
 CONFIG_V3 = struct.Struct('<52f8i4I')
 CONFIG_V5 = struct.Struct('<52f8i4I6f6i6I2I12f')
 PARAMETERS_V3 = ('leg_target_m','leg_position_kp','leg_speed_kp','leg_speed_ki',
@@ -30,6 +31,9 @@ PARAMETERS_V3 = ('leg_target_m','leg_position_kp','leg_speed_kp','leg_speed_ki',
 MAGIC, COMMIT, FLASH = 0x3152514c, 0xc0dec0de, 0x080c0000
 REASONS = {1: 'controller stop (CH5/manual or isolated test timeout)', 2: 'large pitch trigger', 3: 'control fault', 4: 'buffer full'}
 DIAGNOSTIC_BUILDS = {2026100712: 'left', 2026100713: 'right', 2026100714: 'left', 2026100715: 'right', 2026100716: 'left', 2026100717: 'right', 2026100718: 'left', 2026100719: 'right'}
+NEUTRAL_BRAKE_RESUME_BUILDS = (2026112103, 2026112104, 2026112105, 2026112106, 2026112107, 2026112108, 2026112109, 2026112110, 2026112111, 2026112112, 2026112113)
+BOUNDED_REFERENCE_BUILDS = (2026112101, 2026112102, *NEUTRAL_BRAKE_RESUME_BUILDS)
+SIMPLE_PARKING_BUILDS = (2026111602, 2026111603, *BOUNDED_REFERENCE_BUILDS)
 VOLTAGE_PROBE_BUILDS = (2026100714, 2026100715, 2026100718, 2026100719)
 FAULTS = {0: 'none', 1: 'leg length range', 2: 'feedback', 3: 'timing', 4: 'geometry',
           5: 'parameters', 6: 'CAN TX', 7: 'CAN TX disabled', 8: 'state', 9: 'unsafe leg posture/split',
@@ -76,8 +80,10 @@ def read_blocks(blocks, ocd):
 def header_decode(raw, require_commit=True):
     values = HEADER.unpack(raw)
     version = values[1]
-    row_bytes, capacity, configuration_bytes = (ROW_V5.size,500,CONFIG_V5.size) if version==5 else (ROW_V4.size,800,CONFIG_V3.size) if version==4 else (ROW_V3.size,896,CONFIG_V3.size) if version==3 else (ROW.size,1536,0)
-    if (values[0] != MAGIC or version not in (1,2,3,4,5) or values[3] != row_bytes or values[4] != capacity or
+    layouts = {3:(ROW_V3.size,896,CONFIG_V3.size),4:(ROW_V4.size,800,CONFIG_V3.size),
+               5:(ROW_V5.size,500,CONFIG_V5.size),6:(ROW_V6.size,480,CONFIG_V5.size)}
+    row_bytes, capacity, configuration_bytes = layouts.get(version, (ROW.size,1536,0))
+    if (values[0] != MAGIC or version not in (1,2,3,4,5,6) or values[3] != row_bytes or values[4] != capacity or
             not 0 < values[5] <= capacity or (require_commit and values[31] != COMMIT)):
         raise RuntimeError('No valid LQR startup record header on this target')
     config_names = ('wheel_scale','leg_scale','wheel_limit_mv','joint_limit_mv','support_target_n',
@@ -122,8 +128,8 @@ def record_crc(raw_header, raw_rows, raw_configuration=b''):
 
 def rows_decode(raw, count, start_tick, version=2, configuration=None):
     records = []
+    layout = {3:ROW_V3,4:ROW_V4,5:ROW_V5,6:ROW_V6}.get(version,ROW)
     for index in range(count):
-        layout = ROW_V5 if version==5 else ROW_V4 if version==4 else ROW_V3 if version==3 else ROW
         v = layout.unpack_from(raw, index*layout.size)
         record = {'index': index, 'tick_ms': v[0], 'elapsed_ms': (v[0]-start_tick)&0xffffffff,
                   'flags': v[1], 'phase': (v[1]>>8)&255, 'active': bool(v[1]&1),
@@ -183,6 +189,9 @@ def rows_decode(raw, count, start_tick, version=2, configuration=None):
                 if record['active'] and record['phase']==3 and record['motion_damping_active'] else 0.0)
             record['yaw_integral_active']=bool(record['flags']&(1<<30))
             record['yaw_integral_blocked']=bool(record['flags']&(1<<31))
+        if version>=6:
+            record.update(raw_ch4=v[142] if v[142]<=2047 else None,
+                          leg_target_applied_m=v[143])
         records.append(record)
     return records
 
@@ -195,7 +204,7 @@ def symbols(axf):
         command += ['-ex', expression]
     result = subprocess.run(command, capture_output=True, text=True, check=True)
     values = [int(v, 0) for v in re.findall(r'\$\d+ = (0x[0-9a-f]+|\d+)', result.stdout)]
-    if len(values) != 6 or values[1] != 64 or values[3] != HEADER.size or values[4] not in (ROW.size,ROW_V3.size,ROW_V4.size,ROW_V5.size):
+    if len(values) != 6 or values[1] != 64 or values[3] != HEADER.size or values[4] not in (ROW.size,ROW_V3.size,ROW_V4.size,ROW_V5.size,ROW_V6.size):
         raise RuntimeError('AXF does not contain the matching LQR recorder layout')
     return values[0], values[2], values[5]
 
@@ -262,7 +271,7 @@ def export(header, raw_rows, output, source, raw_configuration=b''):
     if header['version']>=3:
         header['configuration'].update(configuration_decode(raw_configuration))
     records = rows_decode(raw_rows, header['count'], header['start_tick_ms'],header['version'],header['configuration'])
-    if header['build_id'] in (2026110802,2026110803,2026110804,2026110805,2026110806,2026110807,2026110808,2026110809,2026110810,2026110811,2026110812,2026110813,2026110814,2026110815,2026110817,2026110818,2026110819,2026110820,2026110821,2026110822,2026110823,2026111201,2026111202,2026111203,2026111204,2026111205,2026111206,2026111207,2026111208,2026111211,2026111212,2026111213,2026111214,2026111215,2026111216,2026111217,2026111218,2026111219,2026111220,2026111221,2026111222,2026111423,2026111424,2026111525,2026111526,2026111527,2026111528,2026111529,2026111530,2026111531,2026111533,2026111601,2026111602):
+    if header['build_id'] in (2026110802,2026110803,2026110804,2026110805,2026110806,2026110807,2026110808,2026110809,2026110810,2026110811,2026110812,2026110813,2026110814,2026110815,2026110817,2026110818,2026110819,2026110820,2026110821,2026110822,2026110823,2026111201,2026111202,2026111203,2026111204,2026111205,2026111206,2026111207,2026111208,2026111211,2026111212,2026111213,2026111214,2026111215,2026111216,2026111217,2026111218,2026111219,2026111220,2026111221,2026111222,2026111423,2026111424,2026111525,2026111526,2026111527,2026111528,2026111529,2026111530,2026111531,2026111533,2026111601,*SIMPLE_PARKING_BUILDS):
         header['control_mode']='native LQR'
         header['native_lqr_semantics']='u=-K(x-reference), 1.47kg nominal DLQR; no row/derivative scaling, intermediate Tp clamp, adaptive lean or extra wheel damping; motor current caps remain'
     if header['build_id']==2026110810:
@@ -355,7 +364,7 @@ def export(header, raw_rows, output, source, raw_configuration=b''):
     elif header['build_id']==2026111214:
         header['native_lqr_semantics']='1213 plus pose/reference-qualified PREPARE dwell before local-PD fade; theta reference slews continuously through RAMP/BALANCE rather than resetting. FAST/5ms IQ, fixed parking goal and continuous CH5 operation retained. Physical stability unverified.'
         header['position_reference_semantics']='true fixed parking goal when locked; bounded +/-5cm LQR position input; goal retained after stop'
-    if header['build_id'] in (2026111217,2026111218,2026111219,2026111220,2026111221,2026111222,2026111423,2026111424,2026111525,2026111526,2026111527,2026111528,2026111529,2026111530,2026111531,2026111533,2026111601,2026111602):
+    if header['build_id'] in (2026111217,2026111218,2026111219,2026111220,2026111221,2026111222,2026111423,2026111424,2026111525,2026111526,2026111527,2026111528,2026111529,2026111530,2026111531,2026111533,2026111601,*SIMPLE_PARKING_BUILDS):
         header['native_lqr_semantics']='Joint1.600kg DLQR, Q=[800,15,200,40,200,80], R=[100000,10000],5ms,40mm estimated COM height; complete coupled T/Tp in every startup phase, no row scaling or additional common pose PD. Model-consistent theta equilibrium and Tp feedforward accompany the applied phi trim. Leg-length velocity PI Kp30/Ki80 has bounded4.5N integral,3N/s rate and support-feedforward-ready gate. Motor2A caps and10A/s current slew retained; no run-duration cutoff. Physical standing, recovery and parking remain unverified.'
         header['position_reference_semantics']='true parking goal captured once at startup or drive release and retained after stop; parking LQR input bounded to +/-0.30m without rewriting goal; driving uses +/-0.05m local tracking window'
         header['native_lqr_design']={
@@ -372,17 +381,17 @@ def export(header, raw_rows, output, source, raw_configuration=b''):
             'recording_limit':'V5 records configured speed Kp/Ki and resultant support commands; the integral state is not a separate row field'}
         header['equilibrium_reference_semantics']='m=body_mass/2, ml=leg_mass_per_side, h=estimated body COM height, L=mean measured leg length: theta_eq=m*h*phi_ref/((m+ml/2)*L), Tp_ff=-m*g*h*phi_ref, wheel feedforward=0. reference[0] records the once-captured startup theta slewing toward theta_eq; reference[4] is applied phi_ref. leg_Tp_nm includes joint-DLQR Tp plus Tp_ff.'
         header['runtime_stop_semantics']='CH5/manual OFF and control faults stop outputs; no running timer. Recorder capacity or the2s stopped logging tail does not stop a running controller.'
-        if header['build_id'] in (2026111218,2026111219,2026111220,2026111221,2026111222,2026111423,2026111424,2026111525,2026111526,2026111527,2026111528,2026111529,2026111530,2026111531,2026111533,2026111601,2026111602):
+        if header['build_id'] in (2026111218,2026111219,2026111220,2026111221,2026111222,2026111423,2026111424,2026111525,2026111526,2026111527,2026111528,2026111529,2026111530,2026111531,2026111533,2026111601,*SIMPLE_PARKING_BUILDS):
             header['recording_boundary_semantics']='Freeze the first run before a new activation enters its stopped observation tail; keep the first trigger reason and exclude all new-run rows. DQ commands are sampled after successful service enqueue; inactive or unsent slots are invalid.'
-        if header['build_id'] in (2026111219,2026111220,2026111221,2026111222,2026111423,2026111424,2026111525,2026111526,2026111527,2026111528,2026111529,2026111530,2026111531,2026111533,2026111601,2026111602):
+        if header['build_id'] in (2026111219,2026111220,2026111221,2026111222,2026111423,2026111424,2026111525,2026111526,2026111527,2026111528,2026111529,2026111530,2026111531,2026111533,2026111601,*SIMPLE_PARKING_BUILDS):
             header['current_command_schedule_semantics']='Keep the 5ms absolute command phase through HAL tick jitter; send at most once per service call and skip expired slots after long gaps. No queued catch-up burst. ACK, STOP and hardware expiry protections remain.'
     if header['build_id']==2026111220:
         header['native_lqr_design']['Q']=[800,15,200,80,200,160]
         header['native_lqr_semantics']=header['native_lqr_semantics'].replace('Q=[800,15,200,40,200,80]','Q=[800,15,200,80,200,160]')
         header['parking_damping_candidate']='Full joint DARE redesign with speed/body-rate costs80/160; precise atan2f attitude conversion, unchanged fusion gains, and observed IMU DWT timing. Offline free/locked-hip/filter/delay screens are not hardware parking proof.'
-    if header['build_id'] in (2026111220,2026111221,2026111222,2026111423,2026111424,2026111525,2026111526,2026111527,2026111528,2026111529,2026111530,2026111531,2026111533,2026111601,2026111602):
+    if header['build_id'] in (2026111220,2026111221,2026111222,2026111423,2026111424,2026111525,2026111526,2026111527,2026111528,2026111529,2026111530,2026111531,2026111533,2026111601,*SIMPLE_PARKING_BUILDS):
         header['imu_angle_semantics']='Precise atan2f roll/yaw, unchanged Mahony fusion gains and gyro input; observational DWT sample-path timing includes preemption.'
-    if header['build_id'] in (2026111221,2026111222,2026111423,2026111424,2026111525,2026111526,2026111527,2026111528,2026111529,2026111530,2026111531,2026111533,2026111601,2026111602):
+    if header['build_id'] in (2026111221,2026111222,2026111423,2026111424,2026111525,2026111526,2026111527,2026111528,2026111529,2026111530,2026111531,2026111533,2026111601,*SIMPLE_PARKING_BUILDS):
         header['parking_revision']='Restore1219 Q40/80 after1220 rearward motion; stationary parking remains unresolved. Preserve precise attitude conversion and command-phase repairs.'
         header['fast_speed_guard_semantics']='FAST int16 speed endpoints retain telemetry but invalidate control kinematics and stop the active group; encoded wheel speed limits are not measured physical speed peaks.'
         header['output_failure_snapshot_semantics']='First output failure is latched in g_motor_foc_failure RAM before STOP invalidates session context; read with matching AXF before reset. V5 format unchanged; this snapshot is not persisted in the record.'
@@ -395,7 +404,7 @@ def export(header, raw_rows, output, source, raw_configuration=b''):
             'learning':'Only neutral accepted control, BALANCE phase, quiet kinematics, support-ready, symmetric legs, unsaturated commands and fresh measured joint Iq; continuous dwell before learning/application. Motion freezes estimate, proposal and any accepted application.',
             'limits':'0.25deg/s and2deg maximum adaptive phi; manual0.5deg trim unchanged. OFF clears applied correction and dwell.',
             'recording':'V5 Flash format unchanged; bias/input/gate detail is in the matching128-byte balance tail ring.'}
-    if header['build_id'] in (2026111424,2026111525,2026111526,2026111527,2026111528,2026111529,2026111530,2026111531,2026111533,2026111601,2026111602):
+    if header['build_id'] in (2026111424,2026111525,2026111526,2026111527,2026111528,2026111529,2026111530,2026111531,2026111533,2026111601,*SIMPLE_PARKING_BUILDS):
         header['native_lqr_semantics']='Startup uses the original six-state feedback; established BALANCE blends to jointly designed seven-state LQI, u=ff-K*error-Ki*z. Parking uses the unbounded true position error. Leg-length PI keeps its support-feedforward-ready gate; role-specific local/hard/remote current caps and10A/s current slew retained; no run-duration cutoff.'
         header['position_reference_semantics']='Ordinary driving integrates a local trajectory within +/-0.05m. Neutral braking and parking use the fixed true parking goal without clipping the position feedback. Integral qualification outside0.6m pauses accumulation only; it never clips the proportional error.'
         header['parking_revision']='Measured-stop motion governor and coupled seven-state LQI. Neutral braking and parking use the fixed true goal without position-error clipping. Physical validation pending.'
@@ -410,7 +419,7 @@ def export(header, raw_rows, output, source, raw_configuration=b''):
             'runtime_debug':'g_balance_servo and g_balance_motion_reference; existing128-byte tail stores actual references, true goal and output torques.',
             'limits':'Current/torque/driver health/FAST endpoint/fall/CH5 protections remain enforced.',
             'physical_validation':'Requires a new grounded trial; model results are not hardware parking proof.'}
-    if header['build_id'] in (2026111525,2026111526,2026111527,2026111528,2026111529,2026111530,2026111531,2026111533,2026111601,2026111602):
+    if header['build_id'] in (2026111525,2026111526,2026111527,2026111528,2026111529,2026111530,2026111531,2026111533,2026111601,*SIMPLE_PARKING_BUILDS):
         header['parking_revision']='Measured-stop parking LQI with a conservative wheel-port drag design proxy; both full K/Ki rows blend over0.5s after governor enters PARKED. Driving, braking and startup retain1424 gains. Physical parking improvement requires a new trial.'
         header['native_lqr_semantics']+=' Measured-stop parking uses separately generated complete T/Tp and Ki rows with the same Q/R costs and a0.00025Nm*s/rad wheel-port design load; the load is not an identified friction measurement.'
         header['normal_balance_servo_design']['parking_schedule']={
@@ -421,22 +430,22 @@ def export(header, raw_rows, output, source, raw_configuration=b''):
             'transition_s':.5,'integral_state':'One retained physical z state; both K and Ki blend. OFF/fault clears both blends and z.',
             'validation_limit':'Design proxy selected using uncertain-model and actual production-C current-slew screens; not a measured robot parameter or hardware proof.'}
         header['normal_balance_servo_design']['runtime_debug']='180-byte RAM rows at80ms, latest20.48s capacity: both legs angle/rate/length, z_next, output I torques, gates, governor phase, measured-Iq-derived Tp and parking blend. V5 persistent format unchanged.'
-    if header['build_id'] in (2026111526,2026111527,2026111528,2026111529,2026111530,2026111531,2026111533,2026111601,2026111602):
+    if header['build_id'] in (2026111526,2026111527,2026111528,2026111529,2026111530,2026111531,2026111533,2026111601,*SIMPLE_PARKING_BUILDS):
         header['native_lqr_semantics']+=' Position-integral eligibility includes only float-roundoff tolerance at the window boundary; physical position, speed/pose, I bounds and actuator limits are unchanged.'
         header['normal_balance_servo_design']['position_gate_numerics']='4*FLT_EPSILON*max(1,abs(x),abs(goal)) comparison tolerance; no P-reference/goal changes or physical-limit relaxation.'
-    if header['build_id'] in (2026111527,2026111528,2026111529,2026111530,2026111531,2026111533,2026111601,2026111602):
+    if header['build_id'] in (2026111527,2026111528,2026111529,2026111530,2026111531,2026111533,2026111601,*SIMPLE_PARKING_BUILDS):
         header['native_lqr_semantics']+=' User-requested3A local limits and STOP-synchronized driver IQ_LIMIT, requiring successful ACK plus exact parameter echo before torque. Driver voltage,10A/s slew and independent phase protection are unchanged.'
         header['trim_application_semantics']='Native startup_enable=1 holds manual trim at0 through PREPARE/RAMP, allowing the original5deg/250ms pose qualification at the initial neutral target. Only after BALANCE does the configured trim slew at0.5deg/s. startup_enable=0 retains the former immediate slew. OFF clears applied trim.'
         header['current_limit_semantics']={'local_limit_a':3.0,'fixed_remote_iq_limit_a':3.0,
             'joint_final_nm_ceiling':.7,'effective_limit':'min(local, verified driver IQ_LIMIT); written under full-group STOP and reapplied after driver restart',
             'phase_protection':'Independent driver phase-current trip is retained; this is a request limit, not proof of sustained3A shaft current.',
             'persistence':'Driver parameter3 is RAM; H7 restores/validates it after reboot. No driver calibration-journal write.'}
-    if header['build_id'] in (2026111528,2026111529,2026111530,2026111531,2026111533,2026111601,2026111602):
+    if header['build_id'] in (2026111528,2026111529,2026111530,2026111531,2026111533,2026111601,*SIMPLE_PARKING_BUILDS):
         header['native_lqr_semantics']=header['native_lqr_semantics'].replace('Measured-stop parking uses','Forward-neutral parking uses')
         header['parking_revision']='Accepted forward-neutral request starts complete parking K/Ki takeover immediately, including BRAKING with nonzero speed/reference or yaw. Full blend takes0.5s;3A limits and measured-stop reversal guard retained. Physical parking improvement requires a new trial.'
         header['normal_balance_servo_design']['parking_schedule']['activation']='Established BALANCE, TARGET_READY, neutral_ready and abs(requested_forward)<=1e-6m/s. First accepted forward-neutral tick starts the blend, independent of governor phase, measured/reference speed and yaw request. Nonzero forward request ramps back to driving gains.'
         header['normal_balance_servo_design']['parking_schedule']['reference_continuity']='Neutral freezes the existing goal once; velocity reference keeps its0.8m/s2 brake ramp. Same retained z state and full K/Ki transition; no goal recapture. Reversal still requires measured speed below0.04m/s for100ms.'
-    if header['build_id'] in (2026111529,2026111530,2026111531,2026111533,2026111601,2026111602):
+    if header['build_id'] in (2026111529,2026111530,2026111531,2026111533,2026111601,*SIMPLE_PARKING_BUILDS):
         header['native_lqr_semantics']=header['native_lqr_semantics'].replace('with the same Q/R costs','with unchanged Q and parking-specific R=[100000,40000] costs')
         header['parking_revision']='Bounded real FAST-history pairing retains10ms freshness/6ms same-leg skew. Forward-neutral parking starts immediately and blends0.5s; complete coupled parking K/Ki regenerated withR=[100000,40000] to reduce dependence on weak common-hip response.3A and support/startup/driving protections retained. Hardware parking improvement requires a new trial.'
         header['normal_balance_servo_design']['parking_schedule']['R']=[100000,40000]
@@ -446,7 +455,7 @@ def export(header, raw_rows, output, source, raw_configuration=b''):
             'timestamps':'Original local FIFO-dequeue timestamps; no extrapolation, retimestamping or hardware-sampling synchronization claim.',
             'invalidation':'Transport changes, bad FAST, clipping and unwrap reseeding must prevent reuse of pre-event history.',
             'limits':'Existing freshness, skew, CH5, driver, pose and3A current guards retained.'}
-    if header['build_id'] in (2026111530,2026111531,2026111533,2026111601,2026111602):
+    if header['build_id'] in (2026111530,2026111531,2026111533,2026111601,*SIMPLE_PARKING_BUILDS):
         header['feedback_failure_diagnostics']={
             'ram_symbol':'g_motor_foc_feedback_failure',
             'source':'Original GetFeedback health snapshot selected by the observer that triggered the robot feedback fault; no later live-node reread.',
@@ -454,7 +463,7 @@ def export(header, raw_rows, output, source, raw_configuration=b''):
             'lifetime':'Retained across feedback recovery and STOP; cleared at initialization or the next accepted active FOC run. RAM only, lost on reset.',
             'reader':'scripts/read_feedback_failure.py',
             'control_change':'Diagnostics only; same1529 parking/driving gains, health thresholds and3A current limits.'}
-    if header['build_id'] in (2026111531,2026111533,2026111601,2026111602):
+    if header['build_id'] in (2026111531,2026111533,2026111601,*SIMPLE_PARKING_BUILDS):
         header['native_dynamic_hip_gain']={
             'default':1.5,'runtime_field':'g_balance.leg_scale','valid_range':[0.0,2.0],
             'formula':'Tp=leg_scale*(-Khip*error-Ki_hip*z)+equilibrium_Tp',
@@ -544,7 +553,7 @@ def export(header, raw_rows, output, source, raw_configuration=b''):
         header['native_dynamic_hip_gain']['default']=1.5
         header['native_dynamic_hip_gain']['scope']='Native six-state feedback; LQI is disabled by default.'
         header['feedback_failure_diagnostics']['control_change']='Active gated COM compensation; LQI off;1.5 dynamic Tp,3A and feedback protections retained.'
-    if header['build_id']==2026111602:
+    if header['build_id'] in SIMPLE_PARKING_BUILDS:
         header['normal_balance_servo_design']['position_integral_default_enabled']=False
         header['normal_balance_servo_design']['integral']='z_k=z_next=0, position integration and wheel/hip I torque OFF; existing feedback K schedule retained.'
         header['parking_revision']='1531 unchanged feedback/I/current/trim +0821 simple drift-to-theta reference adaptation. Not Iq-based COM estimation; physical validation pending.'
@@ -554,6 +563,114 @@ def export(header, raw_rows, output, source, raw_configuration=b''):
             'reference':'Add learned angle to existing equilibrium theta; phi/Tp feedforward and fixed goal unchanged.',
             'retained':'1531 state feedback K, gain table values,1.5 dynamic hip gain,3A/10A/s, trim and protections; position-I accumulation/output OFF per user clarification.',
             'diagnostics':'g_balance.parking_lean_rad/filtered_speed/learning; frozen balance reference[0] contains applied angle.'}
+        if header['build_id'] in (2026111603, *BOUNDED_REFERENCE_BUILDS):
+            header['simple_parking_compensation']['position_lean_assist']={
+                'enabled':True,'gain_rad_per_m':.05,'band_m':.01,'limit_deg':1,'slew_deg_s':.2,
+                'mechanism':'Proportional position->world-leg theta bias; gravity moves the robot toward the fixed goal, no wheel-torque integral, no integral state, collapses with the error.',
+                'excluded':'Position integral accumulation/output stays OFF: extra wheel torque was observed to break static friction and make the robot slide.',
+                'gates':'Same quiet neutral parking gates as the drift adaptation; frozen while driving; cleared on OFF/fault.',
+                'diagnostics':'g_balance.parking_lean_rad now contains drift + position assist; reference[0] records the applied sum.'}
+    if header['build_id'] in BOUNDED_REFERENCE_BUILDS:
+        servo=header['normal_balance_servo_design']
+        brake_deceleration=1.20 if header['build_id'] in NEUTRAL_BRAKE_RESUME_BUILDS else 0.80
+        servo['governor']=(
+            'With the native servo and motion governor enabled, the active position reference approaches the '
+            'governor goal at up to 0.40 m/s after accounting for movement of the tracking window. '
+            'Braking freezes that goal and ramps the velocity '
+            f'reference toward zero at {brake_deceleration:.2f} m/s2. On an ordinary release the active position reference already '
+            'equals the goal. If tracking is interrupted during a transition, the reference continues toward the fixed goal. ')
+        if header['build_id'] in (2026112102, *NEUTRAL_BRAKE_RESUME_BUILDS):
+            servo['governor']+=(
+                'From PARKED, a fresh drive request can enter TRACKING while already rolling in the requested '
+                'direction up to and including 0.40 m/s. Motion within the 0.04 m/s stop band in either '
+                'direction still allows direct entry. The governor captures the current position as the new goal '
+                'and ramps its velocity reference from zero at up to 0.40 m/s2. Opposing motion above the stop '
+                'band or same-direction overspeed enters BRAKING. ')
+            if header['build_id'] in NEUTRAL_BRAKE_RESUME_BUILDS:
+                servo['governor']+=(
+                    'A brake initiated by neutral stick can resume the original direction while both command '
+                    'and measured motion are aligned and measured speed is above 0.04 m/s and at or below '
+                    '0.40 m/s. The handover preserves goal and velocity on the entry tick. A reversal request, '
+                    'opposing motion beyond the stop band, or overspeed requires a zero velocity reference '
+                    'and absolute measured speed at or below 0.04 m/s for 100 ms.')
+            else:
+                servo['governor']+=(
+                    'Once BRAKING, including after a tracking reversal, release requires a zero velocity '
+                    'reference and absolute measured speed at or below 0.04 m/s for 100 ms.')
+        else:
+            servo['governor']+='Release still requires measured speed at or below 0.04 m/s for 100 ms.'
+        servo['parking_position_error']='Position feedback uses measured x minus the active position reference.'
+        servo['parking_schedule']['integral_state']='Position integration is disabled. Both feedback rows use the existing 0.5 s gain blend.'
+        servo['parking_schedule']['reference_continuity']=(
+            'Braking keeps the physical parking goal. During continued tracking after a nonzero velocity reference, '
+            'if measured travel has moved the +/-0.05m window away from the active position reference, '
+            'the reference follows that edge by at most the measured travel increment in that direction. '
+            'It then approaches the goal at up to 0.40 m/s. Tracking entry, braking and parking use only the bounded approach.')
+        header['parking_revision']='1603 feedback gains and parking lean with bounded position-reference steps across tracking, braking and parking.'
+        if header['build_id']==2026112102:
+            header['parking_revision']+=' The sole change from 2101 is same-direction rolling takeover from PARKED within the driving speed limit.'
+        if header['build_id'] in NEUTRAL_BRAKE_RESUME_BUILDS:
+            header['parking_revision']+=(
+                ' Same-direction rolling takeover is also available during a brake initiated by neutral stick. '
+                'The brake velocity reference decelerates at 1.20 m/s2 toward the fixed parking goal.')
+            header['a1_feedback_max_age_ms']={
+                'DIAGNOSTIC':40 if header['build_id']==2026112103 else 50, 'STATUS':40, 'FAST':10}
+        if header['build_id'] in NEUTRAL_BRAKE_RESUME_BUILDS and header['build_id']!=2026112103:
+            header['feedback_failure_diagnostics']['control_change']=(
+                'Build 2104 retains 2103 motion control. The A1 DIAGNOSTIC maximum frame age increases '
+                'from 40 to 50 ms. STATUS accepts up to 40 ms and FAST up to 10 ms.')
+        if header['build_id'] in (2026112105,2026112106,2026112107,2026112108,2026112110,2026112111,2026112112,2026112113):
+            header['remote_leg_length_control']={
+                'channel':'CH4','sbus_channel_index':3,'measured_raw':{'left':302,'center':996,'right':1683},
+                'center_deadband_raw':30,'neutral_dwell_ms':200,'target_range_mm':[60,80],'max_rate_mm_s':10,
+                'permission':'Requires normal BALANCE, existing remote motion permission and a separate continuous CH4 neutral dwell.',
+                'operation':'Right extends both legs, left retracts them, and center holds the current target. STOP returns control to the Watch leg-length target.',
+                'recording':'V5 stores measured left and right leg length in leg_length_m. configuration.leg_target_m is the startup snapshot. Raw CH4 and the live CH4 target are absent from individual Flash rows.'}
+        if header['build_id'] in (2026112106,2026112107,2026112108,2026112110,2026112111,2026112112,2026112113):
+            height=header['remote_leg_length_control']
+            height['split_guard_deg']=10
+            if header['build_id'] in (2026112112,2026112113):
+                height['operation']+=(' At a 10-degree leg split, extension pauses and a raised target is reduced '
+                                      'at 10 mm/s only to the extension already reached by both legs, '
+                                      'with the height deadband and Watch baseline as bounds.')
+            else:
+                height['operation']+=' At a 10-degree leg split, CH4 adjustments pause and any raised target returns to the Watch baseline at 10 mm/s.'
+            if header['build_id']==2026112113:
+                height['operation']+=' An armed CH4 can still retract during recovery. Return to neutral after recovery to rearm extension.'
+            else:
+                height['operation']+=' After recovery, CH4 must return to neutral to rearm.'
+            height['recording']='V6 stores raw_ch4 and leg_target_applied_m in each row. An invalid input is null; the effective target is zero when the leg controller is off.'
+        if header['build_id'] in (2026112107,2026112108,2026112110,2026112111,2026112112,2026112113):
+            height['target_range_mm']={2026112107:[55,80],2026112108:[55,85],2026112110:[45,95],2026112111:[45,125],2026112112:[45,125],2026112113:[45,125]}[header['build_id']]
+            height['permission']='CH4 neutral dwell can complete during startup with valid remote enable and feedback. Target adjustment begins in normal BALANCE.'
+        if header['build_id'] in (2026112109,2026112110,2026112111,2026112112,2026112113):
+            header['parking_revision']+=(
+                ' Same-direction brake resume accelerates at up to 0.80 m/s2 until the velocity reference '
+                'catches the upstream stick target. Normal acceleration remains 0.40 m/s2.')
+        if header['build_id']==2026112109:
+            header['remote_leg_length_control']={
+                'channel':'CH4','enabled':False,'nominal_target_mm':70,
+                'recording':'V6 stores raw CH4 and the applied leg target in each row.'}
+        header['native_lqr_semantics']=(
+            'Startup uses six-state feedback. Established BALANCE blends the existing coupled feedback gains with '
+            'position integration disabled. Leg-length PI keeps its support-feedforward-ready gate. '
+            'The local/hard/remote current caps and 10 A/s current slew remain active. The controller has no run-duration cutoff.')
+        header['position_reference_semantics']=(
+            'V5 Flash reference[2] holds the physical parking goal when position_locked is set. '
+            'Unlocked active rows contain the active position reference. A captured goal is retained in the stopped tail. '
+            'position_error_m is state[2] minus this recorded value. The RAM balance ring records the active '
+            'position reference and parking_goal_m separately, including the return to the +/-0.05m tracking window.')
+        header['velocity_reference_semantics']=(
+            'forward_target_m_s is the upstream slewed stick command. reference[3] is the final '
+            'velocity reference used for feedback. motion_speed_error_m_s is state[3] minus reference[3].')
+        for row in records:
+            row['motion_speed_error_m_s']=row['state'][3]-row['reference'][3]
+        lean=header['simple_parking_compensation']
+        lean['diagnostics']=(
+            'Flash reference[0] is the total world-leg angle reference, including the equilibrium or startup '
+            'reference and the applied parking compensation. parking_lean_deg is its historical column name. '
+            'The separate drift and position contributions are unavailable in V5.')
+        lean['position_lean_assist']['diagnostics']=lean['diagnostics']
     report = {'source': source, 'header': header, 'records': records,
               'limitations': 'Torque/support/voltage are commands, not measurements. The recorder does not control motor stopping; controller faults can independently zero outputs while post-stop logging continues.'}
     if active:
@@ -613,6 +730,7 @@ def export(header, raw_rows, output, source, raw_configuration=b''):
             foc_details += [f'ID{node}_'+name for name in ('requested_Iq_A','applied_Iq_A','actual_Iq_A','current_limit_A','FAST_age_ms','flags','mode','faults')]
         foc_details += ['left_support_requested_N','right_support_requested_N','left_support_limit_N','right_support_limit_N',
                         'left_support_saturated','right_support_saturated','feedback_detail','feedback_motor_id','feedback_ms']
+        height_columns=['raw_ch4','leg_target_applied_mm'] if header['version']>=6 else []
         writer.writerow(('elapsed_ms','phase','active','left_torque_command_mNm','left_voltage_mv',
             'right_voltage_mv','body_pitch_deg','body_rate_deg_s','speed_mm_s','position_error_mm',
             'left_length_mm','right_length_mm','left_angle_deg','right_angle_deg','left_support_N',
@@ -620,7 +738,7 @@ def export(header, raw_rows, output, source, raw_configuration=b''):
             'raw_left_speed_rad_s','raw_right_speed_rad_s','wheel_voltage_saturated','position_locked',
             'validity','control_status','fault_reason','fault_count',
             'T_theta_mNm','T_dtheta_mNm','T_position_mNm','T_speed_mNm','T_pitch_mNm','T_body_rate_mNm',
-            'leg_Tp_saturated','joint_output_saturated','fault_reason_text','new_fault_event','sync_priority_limited',*details,*foc_details))
+            'leg_Tp_saturated','joint_output_saturated','fault_reason_text','new_fault_event','sync_priority_limited',*details,*foc_details,*height_columns))
         for r in records:
             extra = ['']*len(details)
             if header['version']>=3:
@@ -653,6 +771,7 @@ def export(header, raw_rows, output, source, raw_configuration=b''):
                         'foc_current_limit_a','foc_feedback_age_ms','foc_flags','foc_mode','foc_faults')]
                 foc_extra += [*r['support_requested_n'],*r['support_limit_n'],*[int(x) for x in r['support_saturated']],
                               r['feedback_detail'],r['feedback_motor_id'],r['feedback_ms']]
+            height_extra=[r['raw_ch4'],1000*r['leg_target_applied_m']] if height_columns else []
             writer.writerow((r['elapsed_ms'],r['phase'],int(r['active']),1000*r['left_wheel_torque_command_nm'],
                 *r['wheel_voltage_mv'],r['body_pitch_deg'],r['body_rate_deg_s'],1000*r['state'][3],
                 1000*r['position_error_m'],*[1000*v for v in r['leg_length_m']],
@@ -661,7 +780,7 @@ def export(header, raw_rows, output, source, raw_configuration=b''):
                 int(r['position_locked']),r['validity'],r['control_status'],r['fault_reason'],r['fault_count'],
                 *[1000*v for v in r['wheel_components_nm']],
                 int(r['leg_Tp_saturated']),int(r['joint_output_saturated']),r['fault_reason_text'],
-                int(r['new_fault_event']),int(r['sync_priority_limited']),*extra,*foc_extra))
+                int(r['new_fault_event']),int(r['sync_priority_limited']),*extra,*foc_extra,*height_extra))
     print(json.dumps(finite_json({k: v for k,v in report.items() if k != 'records'}), ensure_ascii=False, indent=2))
     print(f'JSON: {output}\nCSV: {csv_path}')
 

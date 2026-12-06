@@ -12,7 +12,7 @@
 #endif
 /* 固定布局与 Flash/主机解码共用；结构大小变化必须同步升级记录格式。 */
 typedef char RecordHeaderSize[sizeof(LqrRecordHeader)==128 ? 1:-1];
-typedef char RecordRowSize[sizeof(LqrRecordRow)==512 ? 1:-1];
+typedef char RecordRowSize[sizeof(LqrRecordRow)==544 && offsetof(LqrRecordRow,raw_ch4)==512 ? 1:-1];
 typedef char RecordConfigurationSize[sizeof(LqrRecordConfiguration)==384 ? 1:-1];
 typedef char RecordFlashFits[sizeof(LqrRecordData)<=LQR_RECORD_FLASH_BYTES ? 1:-1];
 volatile LqrRecordDebug g_lqr_record={.enable=1U,.auto_save=1U,.fall_pitch_deg=35.0f,
@@ -255,6 +255,8 @@ void LqrStartupRecord_Capture(const WheelLegDebug *state)
         row.support_saturated[i]=g_dual_hold.force_saturated[i];
     }
     row.feedback_detail=state->feedback_detail;row.feedback_motor_id=state->feedback_motor_id;row.feedback_ms=state->feedback_ms;
+    row.raw_ch4=g_robot_raw_ch4;
+    row.leg_target_applied_m=g_dual_hold.target_applied_m;
     for (unsigned i=0;i<6;++i) row.foc_actual_iq_a[i]=NAN;
 #if MYLEGWHEEL_A1_CURRENT
     const unsigned node_ids[6]={1,2,3,5,6,7};

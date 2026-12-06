@@ -1,7 +1,6 @@
 #ifndef SBUS_CALIBRATION_CONFIG_H
 #define SBUS_CALIBRATION_CONFIG_H
-/* Measured with outputs OFF on 2026-10-08. Only CH1/CH2 drive the robot.
- * CH3/CH4 remain preview values, with no height/auxiliary actuator owner. */
+/* CH1/CH2 use the measured driving preset; CH4 controls the leg length. */
 #ifndef SBUS_USE_MEASURED_MOTION_PRESET
 #define SBUS_USE_MEASURED_MOTION_PRESET 1
 #endif
@@ -14,4 +13,7 @@
 #define SBUS_CH2_MEASURED_MAX 1698U
 /* Physical driving test: CH2 forward push decreases the channel value. */
 #define SBUS_CH2_FORWARD_DIRECTION (-1)
+#define SBUS_CH4_MEASURED_MIN 302U
+#define SBUS_CH4_MEASURED_CENTER 996U
+#define SBUS_CH4_MEASURED_MAX 1683U
 #endif
