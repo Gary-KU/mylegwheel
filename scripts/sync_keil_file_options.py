@@ -49,7 +49,5 @@ for group_number,group in enumerate(groups,1):
     ET.fromstring(replacement)
     text=text.replace(block,replacement,1)
 ET.fromstring(text)
-backup=root/'backups'/('before_keil_options_sync_'+datetime.now().strftime('%Y%m%d_%H%M%S'))
-backup.mkdir();shutil.copy2(target,backup/target.name)
 target.write_text(text,encoding='utf-8',newline='\r\n')
-print(f'Synchronized {number} file options; original: {backup}')
+print(f'Synchronized {number} file options in {target.name}')
