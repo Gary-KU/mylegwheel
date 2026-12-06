@@ -20,10 +20,14 @@ float invSampleFreq;
 float roll_mahony, pitch_mahony, yaw_mahony;
 char anglesComputed;
 //*-*-*-**-----------------------------------------------------------------------------
-static float invSqrt(float x)  // if use other platform please use float Mahony_invSqrt(float x)
+static float invSqrt(float x)
 {
 	volatile float tmp = 1.0f;
+#if defined(__ARMCC_VERSION)
 	tmp /= __sqrtf(x);
+#else
+	tmp /= sqrtf(x);
+#endif
 	return tmp;
 }
 
