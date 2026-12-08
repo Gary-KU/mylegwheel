@@ -138,6 +138,16 @@
 #endif
 #define BALANCE_DEFAULT_GRAVITY_BIAS_ENABLE      0U
 
+/* Wheel momentum Disturbance Observer (DOB) for adaptive stiction/load rejection.
+ * Keep motor-side 2808 DOB disabled when enabled on H7 (never stack both). */
+#ifndef BALANCE_WHEEL_DOB_ENABLE
+#define BALANCE_WHEEL_DOB_ENABLE                 0U
+#endif
+#define BALANCE_WHEEL_DOB_BW_RAD_S               12.0f
+#define BALANCE_WHEEL_DOB_INERTIA_KG_M2          0.0008f
+#define BALANCE_WHEEL_DOB_LIMIT_NM               0.015f
+#define BALANCE_WHEEL_DOB_GAIN                   0.85f
+
 /* 5. Yaw PI & driving damping / lean adaptation. */
 #define ROBOT_MOTION_DEFAULT_YAW_ENABLE          1U
 #define ROBOT_MOTION_YAW_FEEDBACK_DIRECTION      (-1)

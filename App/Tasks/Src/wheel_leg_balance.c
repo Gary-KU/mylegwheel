@@ -40,6 +40,15 @@ static float balance_pitch_trim;
 static float native_startup_theta_reference;
 static uint32_t balance_startup_parking;
 static float balance_startup_rollback_s;
+#if BALANCE_WHEEL_DOB_ENABLE
+typedef struct {
+    float z_nm;
+    float d_hat_nm;
+    float prev_applied_nm;
+} WheelDobState;
+static WheelDobState wheel_dob;
+volatile float g_balance_wheel_dob_nm;
+#endif
 static unsigned neutral_damping_quiet_ms;
 #endif
 static float balance_parking_lean, balance_parking_speed;
@@ -97,6 +106,10 @@ void wl_balance_reference_clear(void)
     native_startup_theta_reference=0;
     balance_startup_parking=0;
     balance_startup_rollback_s=0;
+#if BALANCE_WHEEL_DOB_ENABLE
+    wheel_dob=(WheelDobState){0};
+    g_balance_wheel_dob_nm=0.0f;
+#endif
     g_balance_parking_integral.correction_m=0;
     g_balance_parking_integral.learning=g_balance_parking_integral.gate_mask=0U;
     g_balance_parking_integral.settle_ms=0U;
@@ -913,6 +926,32 @@ void wl_balance_update(const WheelLegDebug *state, uint32_t dual_active)
     u[1]=c.leg_scale*u[1]+equilibrium_tp;
     brake_adjustment=use_parking_damping ? 0.0f : native_braking_adjustment(state,x,reference,u[0]);
     u[0]+=brake_adjustment;
+#if BALANCE_WHEEL_DOB_ENABLE
+    {
+        const float dob_dt=(float)state->period_ms*0.001f;
+        if(established && state->wheel_valid[0] && state->wheel_valid[1] &&
+           dob_dt>0.0f && isfinite(dob_dt)) {
+            const float omega_w=0.5f*(
+                state->wheel_speed_rad_s[0]*(float)WHEEL_LEFT_DIRECTION+
+                state->wheel_speed_rad_s[1]*(float)WHEEL_RIGHT_DIRECTION);
+            const float g=BALANCE_WHEEL_DOB_BW_RAD_S;
+            const float g_j_w=g*BALANCE_WHEEL_DOB_INERTIA_KG_M2*omega_w;
+            const float alpha=-expm1f(-g*dob_dt);
+            float z_new=wheel_dob.z_nm+alpha*((wheel_dob.prev_applied_nm+g_j_w)-wheel_dob.z_nm);
+            float d_new=clamp_symmetric(z_new-g_j_w,BALANCE_WHEEL_DOB_LIMIT_NM);
+            z_new=d_new+g_j_w;
+            wheel_dob.z_nm=z_new;
+            wheel_dob.d_hat_nm=d_new;
+            g_balance_wheel_dob_nm=BALANCE_WHEEL_DOB_GAIN*d_new;
+            u[0]+=g_balance_wheel_dob_nm;
+            wheel_dob.prev_applied_nm=WHEEL_REQUEST_TORQUE_LIMIT_ENABLED ?
+                clamp_symmetric(u[0],WHEEL_TORQUE_LIMIT_NM) : u[0];
+        } else {
+            wheel_dob=(WheelDobState){0};
+            g_balance_wheel_dob_nm=0.0f;
+        }
+    }
+#endif
     /* 姿态未就绪时仍保留完整 T/Tp；就绪标志只控制摇杆行驶指令的放行。
      * 曾经只保留轮端部分反馈、把 Tp 置零，会破坏原耦合控制器的闭环结构。
      * 这里的 torque_nm 是请求值；判断执行能力还要看下游应用值和实际 Iq。 */
