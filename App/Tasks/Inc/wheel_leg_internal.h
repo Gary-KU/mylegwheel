@@ -61,6 +61,7 @@ int wl_wheel_output(const WheelLegDebug *state, float torque, float limit,
                     float emf_blend, int16_t voltage[8]);
 
 /* Balance & motion controller (wheel_leg_balance.c). */
+extern volatile float g_balance_wheel_dob_side_nm[2];
 void wl_balance_reference_clear(void);
 void wl_motion_clear(RobotMotionStatus status);
 unsigned wl_motion_wheels_stopped(const WheelLegDebug *state);

@@ -46,8 +46,9 @@ typedef struct {
     float d_hat_nm;
     float prev_applied_nm;
 } WheelDobState;
-static WheelDobState wheel_dob;
+static WheelDobState wheel_dob[2];
 volatile float g_balance_wheel_dob_nm;
+volatile float g_balance_wheel_dob_side_nm[2];
 #endif
 static unsigned neutral_damping_quiet_ms;
 #endif
@@ -107,8 +108,11 @@ void wl_balance_reference_clear(void)
     balance_startup_parking=0;
     balance_startup_rollback_s=0;
 #if BALANCE_WHEEL_DOB_ENABLE
-    wheel_dob=(WheelDobState){0};
+    wheel_dob[0]=(WheelDobState){0};
+    wheel_dob[1]=(WheelDobState){0};
     g_balance_wheel_dob_nm=0.0f;
+    g_balance_wheel_dob_side_nm[0]=0.0f;
+    g_balance_wheel_dob_side_nm[1]=0.0f;
 #endif
     g_balance_parking_integral.correction_m=0;
     g_balance_parking_integral.learning=g_balance_parking_integral.gate_mask=0U;
@@ -535,6 +539,13 @@ void wl_balance_update(const WheelLegDebug *state, uint32_t dual_active)
         reference[2]=mo.position_reference_m;
         balance_position_locked=mo.position_locked;motion_braking=mo.braking;
         neutral_settling=mo.neutral_settling;
+        if(neutral_settling) {
+            /* Do not pull backward toward the stick-release position while
+             * coasting to rest; let velocity damping brake smoothly and lock
+             * the settled position once stopped. */
+            reference[2]=x[2];
+            balance_motion_reference.position_reference_m=x[2];
+        }
         driving=fabsf(velocity)>1e-6f;
         g_balance_motion_reference.phase=balance_motion_reference.phase;
         g_balance_motion_reference.velocity_m_s=velocity;
@@ -929,25 +940,34 @@ void wl_balance_update(const WheelLegDebug *state, uint32_t dual_active)
 #if BALANCE_WHEEL_DOB_ENABLE
     {
         const float dob_dt=(float)state->period_ms*0.001f;
-        if(established && state->wheel_valid[0] && state->wheel_valid[1] &&
-           dob_dt>0.0f && isfinite(dob_dt)) {
-            const float omega_w=0.5f*(
-                state->wheel_speed_rad_s[0]*(float)WHEEL_LEFT_DIRECTION+
-                state->wheel_speed_rad_s[1]*(float)WHEEL_RIGHT_DIRECTION);
-            const float g=BALANCE_WHEEL_DOB_BW_RAD_S;
-            const float g_j_w=g*BALANCE_WHEEL_DOB_INERTIA_KG_M2*omega_w;
+        const int enc_dir[2]={WHEEL_LEFT_DIRECTION,WHEEL_RIGHT_DIRECTION};
+        const float g=BALANCE_WHEEL_DOB_BW_RAD_S;
+        if(established && dob_dt>0.0f && isfinite(dob_dt)) {
             const float alpha=-expm1f(-g*dob_dt);
-            float z_new=wheel_dob.z_nm+alpha*((wheel_dob.prev_applied_nm+g_j_w)-wheel_dob.z_nm);
-            float d_new=clamp_symmetric(z_new-g_j_w,BALANCE_WHEEL_DOB_LIMIT_NM);
-            z_new=d_new+g_j_w;
-            wheel_dob.z_nm=z_new;
-            wheel_dob.d_hat_nm=d_new;
-            g_balance_wheel_dob_nm=BALANCE_WHEEL_DOB_GAIN*d_new;
-            u[0]+=g_balance_wheel_dob_nm;
-            wheel_dob.prev_applied_nm=WHEEL_REQUEST_TORQUE_LIMIT_ENABLED ?
-                clamp_symmetric(u[0],WHEEL_TORQUE_LIMIT_NM) : u[0];
+            for(unsigned side=0;side<2;++side) {
+                if(state->wheel_valid[side] && isfinite(state->wheel_speed_rad_s[side])) {
+                    const float omega_w=state->wheel_speed_rad_s[side]*(float)enc_dir[side];
+                    const float prev_applied=isfinite(g_wheel_output.applied_per_side_nm[side]) ?
+                        g_wheel_output.applied_per_side_nm[side] : 0.0f;
+                    const float g_j_w=g*BALANCE_WHEEL_DOB_INERTIA_KG_M2*omega_w;
+                    float z_new=wheel_dob[side].z_nm+alpha*((prev_applied+g_j_w)-wheel_dob[side].z_nm);
+                    float d_new=clamp_symmetric(z_new-g_j_w,BALANCE_WHEEL_DOB_LIMIT_NM);
+                    z_new=d_new+g_j_w;
+                    wheel_dob[side].z_nm=z_new;
+                    wheel_dob[side].d_hat_nm=d_new;
+                    wheel_dob[side].prev_applied_nm=prev_applied;
+                    g_balance_wheel_dob_side_nm[side]=BALANCE_WHEEL_DOB_GAIN*d_new;
+                } else {
+                    wheel_dob[side]=(WheelDobState){0};
+                    g_balance_wheel_dob_side_nm[side]=0.0f;
+                }
+            }
+            g_balance_wheel_dob_nm=0.5f*(g_balance_wheel_dob_side_nm[0]+g_balance_wheel_dob_side_nm[1]);
         } else {
-            wheel_dob=(WheelDobState){0};
+            wheel_dob[0]=(WheelDobState){0};
+            wheel_dob[1]=(WheelDobState){0};
+            g_balance_wheel_dob_side_nm[0]=0.0f;
+            g_balance_wheel_dob_side_nm[1]=0.0f;
             g_balance_wheel_dob_nm=0.0f;
         }
     }

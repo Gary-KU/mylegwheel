@@ -162,12 +162,21 @@ int wl_wheel_output_pair(const WheelLegDebug *state, float torque, float differe
     if(fabsf(differential)>headroom) out.saturated=1U;
     for(unsigned side=0;side<2;++side) {
         float direction=side?-1.0f:1.0f;
-        out.requested_per_side_nm[side]=out.requested_torque_nm+direction*differential;
-        out.applied_per_side_nm[side]=out.applied_torque_nm+direction*out.applied_differential_nm;
+        float dob_nm=0.0f;
+#if BALANCE_WHEEL_DOB_ENABLE
+        dob_nm=isfinite(g_balance_wheel_dob_side_nm[side]) ? g_balance_wheel_dob_side_nm[side] : 0.0f;
+#endif
+        float side_cap=WHEEL_REQUEST_TORQUE_LIMIT_ENABLED ? WHEEL_TORQUE_LIMIT_NM : INFINITY;
+        if(out.current_backend[side])
+            side_cap=fminf(side_cap,MotorCommand_CurrentTorqueLimitNm((uint8_t)id[side]));
+        out.requested_per_side_nm[side]=out.requested_torque_nm+direction*differential+dob_nm;
+        float per_side=out.applied_torque_nm+direction*out.applied_differential_nm+dob_nm;
+        if(isfinite(side_cap)) per_side=clamp_symmetric(per_side,side_cap);
+        out.applied_per_side_nm[side]=per_side;
         if(out.current_backend[side]) {
             out.requested_iq_a[side]=MotorCommand_CurrentForTorque((uint8_t)id[side],out.applied_per_side_nm[side]);
-        } else if(out.applied_differential_nm!=0) {
-            out.torque_voltage_mv[side]+=direction*out.applied_differential_nm*
+        } else if(out.applied_differential_nm!=0 || dob_nm!=0.0f) {
+            out.torque_voltage_mv[side]+=(direction*out.applied_differential_nm+dob_nm)*
                                          (1000.0f*out.output_ratio/c.torque_ratio_nm_per_v[side]);
             out.requested_mv[side]=out.torque_voltage_mv[side]+out.back_emf_mv[side];
             out.voltage_mv[side]=(int16_t)(voltage_direction[side]*clamp_symmetric(out.requested_mv[side],limit));
