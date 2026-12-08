@@ -313,6 +313,19 @@ static void release_during_reversal(float sign) {
  assert(g_balance.position_locked && g_balance.parking_target_m==g_balance.state[2]);
  disarm();
 }
+#include "wheel_leg_internal.h"
+static void sbus_frame_after_observer_tick(void) {
+ cruise(1);
+ assert(g_robot_motion.drive_released && g_robot_motion.command.status==ROBOT_MOTION_TARGET_READY);
+ WheelLegDebug state=g_wheel_leg;
+ /* The SBUS mock stamps a newly acquired frame at the current HAL tick. */
+ state.tick_ms=now-1U;
+ motion_sticks.frame_count=1U;
+ wl_motion_update(&state);
+ assert(g_robot_motion.command.status==ROBOT_MOTION_TARGET_READY);
+ assert(g_robot_motion.drive_released && g_robot_motion.command.requested_forward_m_s>0);
+ disarm();
+}
 static void permissions(void) {
  /* A rejected motion source must retain the pre-existing immediate-zero
   * contract. It must not turn rejection into a neutral-intent brake ramp.
@@ -522,6 +535,8 @@ int main(void) {
  g_balance_motion_reference.enable=1;
  puts("PASS: CH5 OFF, motor/IMU loss and invalid governor settings keep STOP and clear pending motion");
 
+ sbus_frame_after_observer_tick();
+ puts("PASS: a fresh SBUS frame arriving after the observer snapshot does not revoke drive permission");
  permissions();
  puts("PASS: invalid, uncalibrated, disabled and nonfinite motion sources clear velocity immediately and retain the parking goal");
  puts("LIMIT: prescribed feedback checks task behavior, not physical stopping or grounded stability");

@@ -248,6 +248,9 @@ void wl_motion_update(const WheelLegDebug *state)
     const RobotMotionDebug c=g_robot_motion;
     SbusSticks sticks={0};
     (void)SBUS_GetSticks(&sticks);
+    /* An SBUS frame can arrive after the observer stamps this control cycle.
+     * Check its freshness against a tick sampled after acquiring that frame. */
+    const uint32_t input_now_ms=HAL_GetTick();
     RobotMotionPermission permission={
         g_robot_control.remote_enable==1U,
         g_robot_control.remote_switch_on!=0U,
@@ -262,7 +265,7 @@ void wl_motion_update(const WheelLegDebug *state)
     wl_motion_input_trace.normalized_forward=sticks.valid ? sticks.forward : NAN;
     wl_motion_input_trace.source_frame_count=sticks.frame_count;
     wl_motion_input_trace.age_ms=sticks.frame_count ?
-        (uint32_t)(HAL_GetTick()-sticks.received_ms) : UINT32_MAX;
+        (uint32_t)(input_now_ms-sticks.received_ms) : UINT32_MAX;
     wl_motion_input_trace.flags=(sticks.valid?WHEEL_TRACE_INPUT_VALID:0U) |
         (sticks.calibrated?WHEEL_TRACE_INPUT_CALIBRATED:0U) |
         (permission.remote_enabled?WHEEL_TRACE_REMOTE_ENABLED:0U) |
@@ -277,7 +280,7 @@ void wl_motion_update(const WheelLegDebug *state)
         wl_motion_clear(ROBOT_MOTION_BAD_PARAMETERS);return;
     }
     RobotMotionCommand next=c.command;
-    RobotMotion_Update(&c.config,&sticks,&permission,state->tick_ms,state->period_ms,&next);
+    RobotMotion_Update(&c.config,&sticks,&permission,input_now_ms,state->period_ms,&next);
     /* NOT_READY follows input validation. If all permissions except the
      * phase are present, CH4 may complete its neutral dwell during startup. */
     unsigned height_prearm=next.status==ROBOT_MOTION_NOT_READY && !permission.normal_balance &&
@@ -446,6 +449,35 @@ static uint32_t measured_leg_pitch(const WheelLegDebug *state,float *mean_tp)
     }
     return isfinite(*mean_tp);
 }
+static float braking_pose_scale(const WheelLegDebug *state, const float x[6],
+                                const float reference[6])
+{
+    const float leg_error=fmaxf(fabsf(state->leg[0].angle-1.5707963267948966f),
+                                fabsf(state->leg[1].angle-1.5707963267948966f));
+    const float pose_ratio=fmaxf(leg_error/BALANCE_NATIVE_BRAKE_LEG_GATE_RAD,
+        fmaxf(fabsf(x[4]-reference[4])/BALANCE_PARKING_LEAN_POSE_RAD,
+              fabsf(x[5])/BALANCE_PARKING_LEAN_BODY_RATE_RAD_S));
+    return fmaxf(0.0f,fminf(1.0f,2.0f*(1.0f-pose_ratio)));
+}
+
+static float forward_neutral_braking_adjustment(const WheelLegDebug *state, const float x[6],
+                                               const float reference[6], float wheel_nm)
+{
+    if(!state->imu_valid || !state->wheel_valid[0] || !state->wheel_valid[1])
+        return 0.0f;
+    const float slower_wheel=fminf(state->state[0][3],state->state[1][3]);
+    const float overspeed=fminf(slower_wheel,x[3]-reference[3])-BALANCE_MOTION_STOP_SPEED_M_S;
+    if(overspeed<=0.0f)
+        return 0.0f;
+
+    /* Take away forward drive during an accepted forward-to-neutral stop.
+     * Leave stronger existing braking alone, and fade near the stop band. */
+    const float available=fminf(BALANCE_FORWARD_BRAKE_LIMIT_NM,
+                                BALANCE_FORWARD_BRAKE_GAIN_NM_PER_M_S*overspeed);
+    const float target=fminf(BALANCE_FORWARD_BRAKE_TARGET_NM,0.2f*available);
+    return -braking_pose_scale(state,x,reference)*fminf(available,fmaxf(0.0f,wheel_nm+target));
+}
+
 static float native_braking_adjustment(const WheelLegDebug *state, const float x[6],
                                        const float reference[6], float wheel_nm)
 {
@@ -466,12 +498,7 @@ static float native_braking_adjustment(const WheelLegDebug *state, const float x
        left*right<=0.0f || x[3]*speed_error<=0.0f || x[3]*wheel_nm<=0.0f)
         return 0.0f;
 
-    const float leg_error=fmaxf(fabsf(state->leg[0].angle-1.5707963267948966f),
-                                fabsf(state->leg[1].angle-1.5707963267948966f));
-    const float pose_ratio=fmaxf(leg_error/BALANCE_NATIVE_BRAKE_LEG_GATE_RAD,
-        fmaxf(fabsf(x[4]-reference[4])/BALANCE_PARKING_LEAN_POSE_RAD,
-              fabsf(x[5])/BALANCE_PARKING_LEAN_BODY_RATE_RAD_S));
-    const float pose_scale=fmaxf(0.0f, fminf(1.0f, 2.0f*(1.0f-pose_ratio)));
+    const float pose_scale=braking_pose_scale(state,x,reference);
     const float rolling_error=fminf(fabsf(speed_error), fminf(fabsf(left),fabsf(right)));
     const float damping=BALANCE_NATIVE_BRAKE_DAMPING_NM_PER_M_S*
         fmaxf(0.0f,rolling_error-BALANCE_MOTION_STOP_SPEED_M_S);
@@ -1016,7 +1043,9 @@ void wl_balance_update(const WheelLegDebug *state, uint32_t dual_active)
     /* Explicit native swing authority: scale state/I feedback together,
      * preserving the wheel row, radial support and static gravity balance. */
     u[1]=c.leg_scale*u[1]+equilibrium_tp;
-    if(!BALANCE_WHEEL_DOB_ENABLE && !use_parking_damping)
+    if(BALANCE_WHEEL_DOB_ENABLE && neutral_settling && balance_motion_reference.drive_sign>0)
+        brake_adjustment=forward_neutral_braking_adjustment(state,x,reference,u[0]);
+    else if(!BALANCE_WHEEL_DOB_ENABLE && !use_parking_damping)
         brake_adjustment=native_braking_adjustment(state,x,reference,u[0]);
     u[0]+=brake_adjustment;
 #if BALANCE_WHEEL_DOB_ENABLE

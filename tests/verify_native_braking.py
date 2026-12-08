@@ -168,6 +168,34 @@ static void verify_native_output(void)
 }
 
 #if BALANCE_WHEEL_DOB_ENABLE
+static void check_forward_neutral_brake(void)
+{
+    WheelLegDebug state=snapshot(.15f,.15f);
+    state.imu_valid=1U;
+    float x[6]={[3]=.15f};
+    float reference[6]={0};
+    near(forward_neutral_braking_adjustment(&state,x,reference,.015f),-.019f);
+    near(forward_neutral_braking_adjustment(&state,x,reference,.07f),-.022f);
+    near(forward_neutral_braking_adjustment(&state,x,reference,-.008f),0.0f);
+    state.state[0][3]=state.state[1][3]=x[3]=.08f;
+    near(forward_neutral_braking_adjustment(&state,x,reference,.015f),-.0176f);
+    state.state[0][3]=state.state[1][3]=x[3]=.15f;
+    reference[3]=.14f;
+    near(forward_neutral_braking_adjustment(&state,x,reference,.015f),0.0f);
+    reference[3]=0.0f;
+    state.state[1][3]=-.15f;
+    near(forward_neutral_braking_adjustment(&state,x,reference,.015f),0.0f);
+    state=snapshot(-.15f,-.15f);
+    state.imu_valid=1U;
+    x[3]=-.15f;
+    near(forward_neutral_braking_adjustment(&state,x,reference,-.015f),0.0f);
+    state=snapshot(.15f,.15f);
+    state.imu_valid=1U;
+    x[3]=.15f;
+    x[4]=BALANCE_PARKING_LEAN_POSE_RAD;
+    near(forward_neutral_braking_adjustment(&state,x,reference,.015f),0.0f);
+}
+
 static void check_independent_dob(void)
 {
     configure_braking();
@@ -207,7 +235,8 @@ int main(void)
 {
 #if BALANCE_WHEEL_DOB_ENABLE
     check_independent_dob();
-    puts("PASS: independent wheel DOB, per-side saturation and reset");
+    check_forward_neutral_brake();
+    puts("PASS: independent wheel DOB and bounded forward-only neutral braking");
 #else
     check_braking_bounds(1);
     check_braking_bounds(-1);
