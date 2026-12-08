@@ -47,6 +47,7 @@ volatile float g_balance_wheel_dob_side_nm[2];
 #endif
 static unsigned neutral_damping_quiet_ms, neutral_post_brake_ms;
 static unsigned neutral_reached_stop_band;
+static int neutral_stop_direction;
 static float fast_neutral_brake_blend;
 #endif
 static float balance_parking_lean, balance_parking_speed;
@@ -111,6 +112,7 @@ void wl_balance_reference_clear(void)
     balance_startup_rollback_s=0;
     neutral_post_brake_ms=0U;
     neutral_reached_stop_band=0U;
+    neutral_stop_direction=0;
     fast_neutral_brake_blend=0.0f;
 #if BALANCE_WHEEL_DOB_ENABLE
     wheel_dob_z_nm[0]=wheel_dob_z_nm[1]=0.0f;
@@ -554,6 +556,7 @@ void wl_balance_update(const WheelLegDebug *state, uint32_t dual_active)
      * uncommanded displacement beyond5cm. */
     if(!g_balance_motion_reference.enable) {
         neutral_post_brake_ms=0U;
+        neutral_stop_direction=0;
         fast_neutral_brake_blend=0.0f;
     }
     if(g_balance_motion_reference.enable) {
@@ -599,6 +602,16 @@ void wl_balance_update(const WheelLegDebug *state, uint32_t dual_active)
             .neutral_capture=capture,
             .neutral_settled=capture_centered && settled_pose && wl_motion_wheels_stopped(state),
             .neutral_stop_dwell_s=BALANCE_NEUTRAL_CAPTURE_DWELL_S};
+        /* drive_sign is the permission to rejoin a roll, and may be cleared
+         * during a reversal or overspeed. The stop keeps its entry direction. */
+        if(!balance_motion_reference.neutral_capture_pending)
+            neutral_stop_direction=0;
+        if(!neutral_stop_direction && capture && BalanceMotionReference_Sign(requested)==0 &&
+           balance_motion_reference.phase!=BALANCE_MOTION_PARKED) {
+            const float entry_speed=fabsf(x[3])>BALANCE_MOTION_STOP_SPEED_M_S ?
+                x[3] : balance_motion_reference.velocity_m_s;
+            neutral_stop_direction=BalanceMotionReference_Sign(entry_speed);
+        }
         BalanceMotionReferenceOutput mo;
         /* Rejected input clears velocity immediately, as RobotMotion_Update
          * promises. Preserve the true parking goal even during PREPARE. */
@@ -619,6 +632,7 @@ void wl_balance_update(const WheelLegDebug *state, uint32_t dual_active)
         reference[2]=mo.position_reference_m;
         balance_position_locked=mo.position_locked;motion_braking=mo.braking;
         neutral_settling=mo.neutral_settling && capture_centered;
+        if(!mo.neutral_settling) neutral_stop_direction=0;
         if(neutral_settling) {
             /* Remove the driving position error while velocity feedback brakes.
              * The governor captures the parking point only after the stop dwell. */
@@ -1043,7 +1057,7 @@ void wl_balance_update(const WheelLegDebug *state, uint32_t dual_active)
     /* Explicit native swing authority: scale state/I feedback together,
      * preserving the wheel row, radial support and static gravity balance. */
     u[1]=c.leg_scale*u[1]+equilibrium_tp;
-    if(BALANCE_WHEEL_DOB_ENABLE && neutral_settling && balance_motion_reference.drive_sign>0)
+    if(BALANCE_WHEEL_DOB_ENABLE && neutral_settling && neutral_stop_direction>0)
         brake_adjustment=forward_neutral_braking_adjustment(state,x,reference,u[0]);
     else if(!BALANCE_WHEEL_DOB_ENABLE && !use_parking_damping)
         brake_adjustment=native_braking_adjustment(state,x,reference,u[0]);

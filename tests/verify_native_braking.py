@@ -196,6 +196,30 @@ static void check_forward_neutral_brake(void)
     near(forward_neutral_braking_adjustment(&state,x,reference,.015f),0.0f);
 }
 
+static void check_neutral_brake_after_rejoin_permission_clears(float speed)
+{
+    configure_braking();
+    wl_balance_reference_clear();
+    g_balance.enable=1;
+    g_robot_control.startup_enable=1;
+    g_robot_motion.neutral_ready=1;
+    WheelLegDebug state=snapshot(speed,speed);
+    state.imu_valid=1;
+    /* The motion governor has already revoked rejoining the old direction. */
+    balance_motion_reference=(BalanceMotionReferenceState){
+        .initialized=1, .phase=BALANCE_MOTION_BRAKING, .drive_sign=0
+    };
+    wl_balance_update(&state,1);
+    assert(g_balance.status==1 && balance_motion_reference.neutral_capture_pending);
+    assert(neutral_stop_direction==(speed>0 ? 1 : -1));
+    if(speed>0)
+        assert(g_balance.motion_damping_torque_nm<0.0f && g_balance.torque_nm[0]<0.0f);
+    else
+        near(g_balance.motion_damping_torque_nm,0.0f);
+    wl_balance_update(&state,0);
+    assert(neutral_stop_direction==0);
+}
+
 static void check_independent_dob(void)
 {
     configure_braking();
@@ -236,7 +260,9 @@ int main(void)
 #if BALANCE_WHEEL_DOB_ENABLE
     check_independent_dob();
     check_forward_neutral_brake();
-    puts("PASS: independent wheel DOB and bounded forward-only neutral braking");
+    check_neutral_brake_after_rejoin_permission_clears(.20f);
+    check_neutral_brake_after_rejoin_permission_clears(-.20f);
+    puts("PASS: independent wheel DOB and forward-only braking after the motion rejoin permission clears");
 #else
     check_braking_bounds(1);
     check_braking_bounds(-1);
