@@ -61,6 +61,8 @@ unsigned critical_depth;
 static uint32_t now_ms;
 static unsigned abort_calls, start_calls, invalidate_calls, clean_calls, bsp_calls;
 static int start_fail, abort_fail, task_mode, task_waits;
+static int inject_task_burst;
+static void queue_task_burst(void);
 static uint8_t hardware_receiving;
 static TickType_t last_delay;
 static jmp_buf task_escape;
@@ -85,8 +87,14 @@ BaseType_t xQueueSendFromISR(QueueHandle_t queue, const void *data, BaseType_t *
 }
 BaseType_t xQueueReceive(QueueHandle_t queue, void *data, TickType_t timeout) {
     TestQueue *q = queue;
+    if (task_mode && timeout && inject_task_burst) {
+        assert(q->count == 0);
+        inject_task_burst = 0;
+        queue_task_burst();
+        assert(q->count >= 2);
+    }
     if (q->count == 0) {
-        if (task_mode) {
+        if (task_mode && timeout) {
             assert(timeout == 20U);
             now_ms += timeout;
             if (++task_waits == 2) longjmp(task_escape, 1);
@@ -110,7 +118,7 @@ BaseType_t xQueueReset(QueueHandle_t queue) {
 }
 BaseType_t xTaskCreate(void (*task)(void *), const char *name, unsigned stack,
                        void *argument, unsigned priority, void *handle) {
-    assert(!strcmp(name, "sbus_rx") && stack == 384 && priority == 3);
+    assert(!strcmp(name, "sbus_rx") && stack == 384 && priority == 5);
     assert(argument == NULL && handle == NULL); created_task = task; return pdPASS;
 }
 void vTaskDelay(TickType_t timeout) {
@@ -228,6 +236,17 @@ static void send_frame(const SbusFrame *frame) {
     uint8_t bytes[25]; pack_frame(frame, 0, bytes);
     write_dma(bytes, 25, 1); idle_event(); pump();
 }
+static void queue_task_burst(void) {
+    SbusFrame first = frame_values(172), next = frame_values(992);
+    uint8_t bytes[25];
+    hardware_position = 0;
+    pack_frame(&first, 0, bytes);
+    write_dma(bytes, 25, 1); idle_event();
+    now_ms += 3;
+    pack_frame(&next, 0, bytes);
+    write_dma(bytes, 25, 1); idle_event();
+    now_ms += 6;
+}
 static void expect_state(const SbusFrame *frame, int valid) {
     SbusState state; assert(SBUS_GetState(&state) == valid && state.link_ok == valid);
     assert_frame(&state.frame, frame);
@@ -267,10 +286,13 @@ static void test_receiver(void) {
 
     now_ms = 100; a.channel17 = 1; a.channel18 = 1; send_frame(&a); expect_state(&a, 1);
     a.frame_lost = 1; send_frame(&a); expect_state(&a, 0);
+    assert(!SBUS_GetState(&state) && state.reject_mask==SBUS_REJECT_FRAME_LOST);
     a.frame_lost = 0; a.failsafe = 1; send_frame(&a); expect_state(&a, 0);
+    assert(!SBUS_GetState(&state) && state.reject_mask==SBUS_REJECT_FAILSAFE);
     a.failsafe = 0; send_frame(&a); expect_state(&a, 1);
     assert(SBUS_GetState(&state) && state.received_ms == 100);
     now_ms = 200; expect_state(&a, 1); now_ms = 201; expect_state(&a, 0);
+    assert(!SBUS_GetState(&state) && state.reject_mask==SBUS_REJECT_STALE);
     SBUS_DebugUpdate(); assert(!g_sbus_debug.state.link_ok);
     now_ms = UINT32_MAX - 25U; send_frame(&a); now_ms = 10; expect_state(&a, 1);
     now_ms = 75; expect_state(&a, 0); /* Clock wrapping and exact age boundary. */
@@ -290,6 +312,7 @@ static void test_receiver(void) {
     SBUS_DebugUpdate(); assert(g_sbus_debug.state.link_ok);
     huart5.ErrorCode = 4U;
     HAL_UART_ErrorCallback(&huart5); expect_state(&b, 0);
+    assert(!SBUS_GetState(&state) && (state.reject_mask&SBUS_REJECT_TRANSPORT_EPOCH));
     assert(!g_sbus_debug.state.link_ok && !g_sbus_debug.rx_active);
     assert(g_sbus_debug.recovery_pending && g_sbus_debug.last_uart_error == 4);
     assert(recovery_pending && !rx_active);
@@ -390,9 +413,15 @@ static void test_receiver(void) {
     }
 
     /* Run the actual infinite task up to its blocking wait / retry delay. */
-    task_mode = 1; task_waits = 0;
+    task_mode = 1; task_waits = 0; inject_task_burst = 1;
+    const uint32_t debug_before = g_sbus_debug.task_iterations;
+    const uint32_t frames_before = counters.valid_frames;
     if (setjmp(task_escape) == 0) created_task(NULL);
     assert(task_waits == 2 && last_delay == 0);
+    assert(counters.valid_frames == frames_before+2 && ((TestQueue *)rx_queue)->count == 0);
+    assert(g_sbus_debug.state.frame.channel[0] == frame_values(992).channel[0]);
+    assert(g_sbus_debug.diagnostics.max_queue_delay_ms >= 9);
+    assert(g_sbus_debug.task_iterations == debug_before+2);
     start_fail = 1;
     if (setjmp(task_escape) == 0) created_task(NULL);
     assert(last_delay == 20 && !rx_active && recovery_pending);

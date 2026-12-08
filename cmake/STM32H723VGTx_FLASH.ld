@@ -17,6 +17,7 @@ MEMORY
   LED_DMA (rw)  : ORIGIN = 0x24000000, LENGTH = 1K
   SBUS_DMA(rw)  : ORIGIN = 0x24000400, LENGTH = 1K
   LQR_REC (rw)  : ORIGIN = 0x24001000, LENGTH = 256K
+  PARK_REC (rw) : ORIGIN = 0x24041000, LENGTH = 60K
 }
 
 SECTIONS
@@ -115,6 +116,11 @@ SECTIONS
     *(.bss.lqr_record*)
     . = ALIGN(4);
   } >LQR_REC
+
+  .bss.lqr_parking_trace (NOLOAD) :
+  {
+    KEEP(*(.bss.lqr_parking_trace))
+  } >PARK_REC
 
   .bss :
   {

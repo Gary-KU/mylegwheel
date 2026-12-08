@@ -36,10 +36,9 @@
 #define MOTOR_FOC_COMMAND_PERIOD_MS 5U
 #endif
 /* Torque targets and the independent CAN group release use separate periods. */
-#if defined(MOTOR_FOC_GROUP_BENCH) && MOTOR_FOC_GROUP_BENCH
+#if (MYLEGWHEEL_A1_CURRENT && MOTOR_FOC_GROUP_CURRENT) || \
+    (defined(MOTOR_FOC_GROUP_BENCH) && MOTOR_FOC_GROUP_BENCH)
 #define MOTOR_FOC_TARGET_PERIOD_MS 2U
-#elif MYLEGWHEEL_A1_CURRENT && MOTOR_FOC_GROUP_CURRENT
-#define MOTOR_FOC_TARGET_PERIOD_MS 3U
 #else
 #define MOTOR_FOC_TARGET_PERIOD_MS 5U
 #endif

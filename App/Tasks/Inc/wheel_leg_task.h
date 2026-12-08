@@ -53,6 +53,7 @@ typedef struct {
     /* Diagnostic snapshots, LF/LR/RF/RR; never used by actuator control. */
     float joint_angle_rad[4], joint_shaft_speed_rad_s[4];
     uint32_t joint_feedback_age_ms[4], joint_feedback_valid[4];
+    uint32_t imu_sample_rtos_tick;
 } WheelLegDebug;
 
 extern volatile WheelLegDebug g_wheel_leg;
@@ -82,6 +83,10 @@ enum {
     ROBOT_READY_SPEED = 8U, ROBOT_READY_SUPPORT = 16U, ROBOT_READY_ALL = 31U,
     ROBOT_READY_WHEELS_STOPPED = 32U
 };
+enum {
+    ROBOT_STOP_NONE, ROBOT_STOP_SBUS, ROBOT_STOP_CH5, ROBOT_STOP_CAN_TX,
+    ROBOT_STOP_CAN_TRANSPORT, ROBOT_STOP_CONTROL_FAULT, ROBOT_STOP_OTHER
+};
 typedef struct {
     uint32_t enable, status; /* 0 off, 1 queued, 2 feedback, 3 parameters, 4 TX,
                              * 5 TX disabled, 6 wheel-test/zeroing ownership. */
@@ -97,6 +102,8 @@ typedef struct {
     uint32_t remote_center_raw, remote_off_raw, remote_tolerance_raw;
     uint32_t feedback_only; /* 1 blocks all control/test outputs; sensor telemetry still runs. */
     float remote_ch5_percent; /* Processed signed CH5: upper +100, center 0, lower -100. */
+    uint32_t stop_source; /* First active-to-stopped cause in this control cycle. */
+    uint32_t sbus_reject_mask, sbus_frame_count, sbus_age_ms;
 } RobotControlDebug;
 /* 总开关同时控制双腿保持和完整 LQR，默认关闭。
  * CH5 默认接管使能；上电、断连或故障后须先到中/下挡，再拨上挡重新解锁。
@@ -224,6 +231,7 @@ typedef struct {
     float filtered_yaw_rate_rad_s;
     float yaw_integral_nm; /* Bounded correction; cleared on release/reversal/stop. */
     uint32_t yaw_integral_blocked; /* Cap, slew or wheel headroom blocks growth. */
+    uint32_t input_neutral, startup_quiet_ms, drive_released;
 } RobotMotionDebug;
 extern volatile RobotMotionDebug g_robot_motion;
 extern volatile uint16_t g_robot_raw_ch4; /* Snapshot consumed by the height controller. */

@@ -1,6 +1,7 @@
 /* FDCAN1 : PD0=RX, PD1=TX (AF9), 1Mbps 经典CAN(兼容 STM32F103 bxCAN) */
 
 #include "bsp_fdcan.h"
+#include "FreeRTOS.h"
 
 FDCAN_HandleTypeDef hfdcan1;
 volatile FdcanClockDebug g_fdcan_clock;
@@ -76,7 +77,7 @@ void HAL_FDCAN_MspInit(FDCAN_HandleTypeDef* fdcanHandle)
 
   if (fdcanHandle->Instance == FDCAN1)
   {
-    /* HSE 24MHz -> PLL1Q 50MHz, below APB1 64MHz; CCU DIV1. */
+    /* HSE 24 MHz -> PLL1Q 50 MHz, APB1 50 MHz; CCU DIV1. */
     PeriphClkInitStruct.PeriphClockSelection = RCC_PERIPHCLK_FDCAN;
     PeriphClkInitStruct.FdcanClockSelection = RCC_FDCANCLKSOURCE_PLL;
     if (HAL_RCCEx_PeriphCLKConfig(&PeriphClkInitStruct) != HAL_OK)
@@ -95,7 +96,8 @@ void HAL_FDCAN_MspInit(FDCAN_HandleTypeDef* fdcanHandle)
     GPIO_InitStruct.Alternate = GPIO_AF9_FDCAN1;
     HAL_GPIO_Init(GPIOD, &GPIO_InitStruct);
     /* RX/error callbacks only notify the priority-5 receive task. */
-    HAL_NVIC_SetPriority(FDCAN1_IT0_IRQn, 6U, 0U);
+    /* Highest priority allowed to notify the FreeRTOS receive task. */
+    HAL_NVIC_SetPriority(FDCAN1_IT0_IRQn, configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY, 0U);
     HAL_NVIC_EnableIRQ(FDCAN1_IT0_IRQn);
   }
 }

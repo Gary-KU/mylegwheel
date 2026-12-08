@@ -5,6 +5,53 @@
 #include "motor_command.h"
 #include <math.h>
 
+#if ROBOT_NATIVE_LQR && MYLEGWHEEL_A1_CURRENT && MOTOR_FOC_GROUP_CURRENT && !MOTOR_FOC_GROUP_BENCH
+/* Retain the existing trace symbol across controller builds. */
+volatile float g_id3_parking_stiction_nm;
+#if !BALANCE_WHEEL_DOB_ENABLE
+#define ID3_PARKING_STICTION 1
+#include "balance_motion_reference.h"
+#include "motor_foc.h"
+#include "parking_stiction.h"
+#include "main.h"
+#include "FreeRTOS.h"
+#include "task.h"
+
+static ParkingStiction left_stiction;
+
+static float parking_left_assist(const WheelLegDebug *state, float base_nm, float cap_nm)
+{
+    if(!wl_robot_control_active || !g_robot_control.enable ||
+       g_robot_control.startup_phase!=ROBOT_STARTUP_BALANCE ||
+       !g_robot_control.remote_link_ok || !g_robot_control.remote_switch_on ||
+       !g_robot_motion.input_neutral || g_robot_motion.translating ||
+       !g_balance.position_locked || !g_balance_motion_reference.enable ||
+       g_balance_motion_reference.phase!=BALANCE_MOTION_PARKED ||
+       !state->wheel_valid[0] || !state->wheel_valid[1] ||
+       !state->imu_valid || !(fabsf(state->wheel_speed_rad_s[1])<=1.0f)) {
+        left_stiction=(ParkingStiction){0};
+        return 0.0f;
+    }
+
+    ParkingStictionSample sample;
+    unsigned valid;
+    taskENTER_CRITICAL();
+    const volatile MotorFocNode *node=&g_motor_foc.node[WHEEL_LEFT_CAN_ID-1U];
+    sample=(ParkingStictionSample){node->fast_angle_rad,node->fast_speed_rad_s,node->fast_iq_a,
+                                   node->fast_ms,node->fast_count};
+    valid=node->fast_valid && node->fast_seen && !node->fast_speed_clipped &&
+        node->epoch==g_motor_foc.transport_epoch && node->mode==3U && (node->fast_flags&1U) &&
+        !node->faults && !node->board_faults &&
+        HAL_GetTick()-node->fast_ms<=MOTOR_FOC_FAST_TIMEOUT_MS;
+    taskEXIT_CRITICAL();
+
+    return ParkingStiction_Update(&left_stiction,valid ? &sample : NULL,base_nm,
+            MotorCommand_CurrentForTorque(WHEEL_LEFT_CAN_ID,base_nm),
+            cap_nm-fabsf(base_nm),state->period_ms);
+}
+#endif
+#endif
+
 volatile WheelOutputDebug g_wheel_output = {
     .torque_ratio_nm_per_v = {WHEEL_LEFT_TORQUE_RATIO, WHEEL_RIGHT_TORQUE_RATIO},
     .supply_voltage_v = WHEEL_SUPPLY_VOLTAGE_V
@@ -69,7 +116,7 @@ int wl_joint_output_prepare(const WheelLegDebug *state, const DualHoldDebug *c,
     return 1;
 }
 
-void wl_wheel_output_clear(void)
+static void wheel_output_clear_debug(void)
 {
     g_wheel_output.effective_supply_voltage_v=0;
     g_wheel_output.output_ratio=0; g_wheel_output.back_emf_blend=0;
@@ -87,6 +134,15 @@ void wl_wheel_output_clear(void)
     }
 }
 
+void wl_wheel_output_clear(void)
+{
+#if ID3_PARKING_STICTION
+    left_stiction=(ParkingStiction){0};
+    g_id3_parking_stiction_nm=0.0f;
+#endif
+    wheel_output_clear_debug();
+}
+
 int wl_wheel_output_pair(const WheelLegDebug *state, float torque, float differential, float limit,
                         float emf_blend, int16_t voltage[8])
 {
@@ -96,7 +152,7 @@ int wl_wheel_output_pair(const WheelLegDebug *state, float torque, float differe
     const unsigned id[2]={WHEEL_LEFT_CAN_ID,WHEEL_RIGHT_CAN_ID};
     WheelOutputDebug out={0};
     unsigned legacy_wheel=!MotorCommand_UsesCurrent((uint8_t)id[0]) || !MotorCommand_UsesCurrent((uint8_t)id[1]);
-    wl_wheel_output_clear();
+    wheel_output_clear_debug();
     if (!isfinite(torque) || !isfinite(differential) || fabsf(differential)>ROBOT_MOTION_YAW_TORQUE_LIMIT_NM+1e-7f ||
         (legacy_wheel && (!isfinite(limit) || limit<=0 || limit>WHEEL_VOLTAGE_LIMIT_MV ||
         !isfinite(c.supply_voltage_v) || c.supply_voltage_v<0 ||
@@ -162,23 +218,39 @@ int wl_wheel_output_pair(const WheelLegDebug *state, float torque, float differe
     if(fabsf(differential)>headroom) out.saturated=1U;
     for(unsigned side=0;side<2;++side) {
         float direction=side?-1.0f:1.0f;
-        float dob_nm=0.0f;
-#if BALANCE_WHEEL_DOB_ENABLE
-        dob_nm=isfinite(g_balance_wheel_dob_side_nm[side]) ? g_balance_wheel_dob_side_nm[side] : 0.0f;
+        out.requested_per_side_nm[side]=out.requested_torque_nm+direction*differential;
+        out.applied_per_side_nm[side]=out.applied_torque_nm+direction*out.applied_differential_nm;
+#if ROBOT_NATIVE_LQR && BALANCE_WHEEL_DOB_ENABLE
+        const float correction=g_balance_wheel_dob_side_nm[side];
+        if(isfinite(correction) && correction!=0.0f) {
+            float cap=WHEEL_REQUEST_TORQUE_LIMIT_ENABLED ? WHEEL_TORQUE_LIMIT_NM : INFINITY;
+            if(out.current_backend[side])
+                cap=fminf(cap,MotorCommand_CurrentTorqueLimitNm((uint8_t)id[side]));
+            const float requested=out.applied_per_side_nm[side]+correction;
+            out.requested_per_side_nm[side]+=correction;
+            out.applied_per_side_nm[side]=clamp_symmetric(requested,cap);
+            if(out.applied_per_side_nm[side]!=requested) {
+                out.torque_saturated=1U;
+                out.saturated=1U;
+            }
+        }
 #endif
-        float side_cap=WHEEL_REQUEST_TORQUE_LIMIT_ENABLED ? WHEEL_TORQUE_LIMIT_NM : INFINITY;
-        if(out.current_backend[side])
-            side_cap=fminf(side_cap,MotorCommand_CurrentTorqueLimitNm((uint8_t)id[side]));
-        out.requested_per_side_nm[side]=out.requested_torque_nm+direction*differential+dob_nm;
-        float per_side=out.applied_torque_nm+direction*out.applied_differential_nm+dob_nm;
-        if(isfinite(side_cap)) per_side=clamp_symmetric(per_side,side_cap);
-        out.applied_per_side_nm[side]=per_side;
         if(out.current_backend[side]) {
+#if ID3_PARKING_STICTION
+            if(side==0U) {
+                float cap=MotorCommand_CurrentTorqueLimitNm(WHEEL_LEFT_CAN_ID);
+                if(WHEEL_REQUEST_TORQUE_LIMIT_ENABLED) cap=fminf(cap,WHEEL_TORQUE_LIMIT_NM);
+                g_id3_parking_stiction_nm=parking_left_assist(state,out.applied_per_side_nm[side],cap);
+                out.applied_per_side_nm[side]+=g_id3_parking_stiction_nm;
+                out.requested_per_side_nm[side]+=g_id3_parking_stiction_nm;
+            }
+#endif
             out.requested_iq_a[side]=MotorCommand_CurrentForTorque((uint8_t)id[side],out.applied_per_side_nm[side]);
-        } else if(out.applied_differential_nm!=0 || dob_nm!=0.0f) {
-            out.torque_voltage_mv[side]+=(direction*out.applied_differential_nm+dob_nm)*
+        } else if(out.applied_per_side_nm[side]!=out.applied_torque_nm) {
+            out.torque_voltage_mv[side]+=(out.applied_per_side_nm[side]-out.applied_torque_nm)*
                                          (1000.0f*out.output_ratio/c.torque_ratio_nm_per_v[side]);
             out.requested_mv[side]=out.torque_voltage_mv[side]+out.back_emf_mv[side];
+            if(fabsf(out.requested_mv[side])>limit) out.saturated=1U;
             out.voltage_mv[side]=(int16_t)(voltage_direction[side]*clamp_symmetric(out.requested_mv[side],limit));
         }
     }

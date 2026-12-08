@@ -50,6 +50,8 @@ static GroupCurrentPending group_pending[2];
 volatile struct {
     uint32_t sent[2], coalesced[2], late_reference[2], max_reference_age_us[2], held[2];
     uint32_t stale_target, missed_phase;
+    uint32_t max_publish_gap_ms[2];
+    uint32_t deadline_group, deadline_target_age_ms, deadline_release_age_ms;
 } g_motor_foc_phase_tx;
 static bool send_scheduled_group(unsigned group, uint16_t reference_timestamp);
 volatile MotorFocGroupStats g_motor_foc_group_stats[8];
@@ -890,6 +892,16 @@ static int direct_feedback_ready(unsigned slot,const MotorFocNode *n,uint32_t no
 #define GROUP_TARGET_LIMIT_MS 7U
 #endif
 #define GROUP_RELEASE_LIMIT_MS 8U
+
+static void capture_group_deadline(unsigned group, uint32_t now)
+{
+    const GroupCurrentPending *pending = &group_pending[group];
+    g_motor_foc_phase_tx.deadline_group = group;
+    g_motor_foc_phase_tx.deadline_target_age_ms = now - pending->target_ms;
+    g_motor_foc_phase_tx.deadline_release_age_ms = now - pending->last_send_or_start_ms;
+    capture_failure(MOTOR_FOC_FAILURE_TX_DEADLINE, 8U);
+}
+
 static bool send_group_currents(uint32_t mask,const int16_t targets[8],uint32_t now,
                                 uint32_t epoch,uint32_t events)
 {
@@ -901,7 +913,7 @@ static bool send_group_currents(uint32_t mask,const int16_t targets[8],uint32_t 
         const GroupCurrentPending *pending = &group_pending[group];
         if (pending->mask && queued_ms - pending->last_send_or_start_ms >= GROUP_RELEASE_LIMIT_MS) {
             ++g_motor_foc_phase_tx.missed_phase;
-            capture_failure(MOTOR_FOC_FAILURE_TX_DEADLINE, 8U);
+            capture_group_deadline(group, queued_ms);
             taskEXIT_CRITICAL();
             return false;
         }
@@ -919,7 +931,11 @@ static bool send_group_currents(uint32_t mask,const int16_t targets[8],uint32_t 
         if (!selected_mask) continue;
         GroupCurrentPending *pending = &group_pending[group];
         if (pending->new_target) ++g_motor_foc_phase_tx.coalesced[group];
-        if (!pending->mask) pending->last_send_or_start_ms = queued_ms;
+        if (pending->mask) {
+            const uint32_t gap = queued_ms - pending->target_ms;
+            if (gap > g_motor_foc_phase_tx.max_publish_gap_ms[group])
+                g_motor_foc_phase_tx.max_publish_gap_ms[group] = gap;
+        } else pending->last_send_or_start_ms = queued_ms;
         pending->mask = selected_mask;
         pending->target_ms = queued_ms;
         pending->epoch = epoch;
@@ -968,7 +984,8 @@ static bool send_scheduled_group(unsigned group, uint16_t reference_timestamp)
         if (failure) fault_slot = slot;
     }
     if (failure) {
-        capture_failure(failure, fault_slot);
+        if (failure == MOTOR_FOC_FAILURE_TX_DEADLINE) capture_group_deadline(group, now);
+        else capture_failure(failure, fault_slot);
         g_motor_foc.stop_request = 1U;
         return true;
     }

@@ -240,6 +240,29 @@ int main(void) {
  motors[JOINT_LF_CAN_ID-1].online=0;step();stopped();
  assert(g_robot_control.last_fault.reason==ROBOT_FAULT_FEEDBACK);
  puts("PASS: OFF clears applied correction, rearm reacquires dwell; missing motor feedback retains physical STOP");
+
+ configure(1);arm_until_balanced();
+ /* Production uses the coupled K blend with its position integral off. */
+ g_balance_servo.enable=1U;
+ for(unsigned n=0;n<1000U;++n) {
+  step();
+  assert(g_robot_control.enable && g_balance.status==1U);
+  assert(!g_balance_servo.learning && g_balance_servo.integral_m_s==0.0f);
+ }
+ assert(g_balance_servo.active && g_balance_bias.applied_phi_rad>0.0f);
+ /* Both encoders reading the same motor-coordinate sign means opposite
+  * ground speeds. Their mean alone would look stationary. */
+ motors[WHEEL_LEFT_CAN_ID-1].speed_rad_s=.10f/WHEEL_RADIUS_M;
+ motors[WHEEL_RIGHT_CAN_ID-1].speed_rad_s=.10f/WHEEL_RADIUS_M;
+ const float offset=g_balance_bias.applied_phi_rad;
+ const unsigned samples=g_balance_bias.samples;
+ for(unsigned n=0;n<30U;++n) {
+  step();
+  assert(g_robot_control.enable && g_balance.status==1U);
+  assert(!g_balance_bias.learning && g_balance_bias.samples==samples);
+  assert(g_balance_bias.applied_phi_rad==offset && g_balance_bias.confidence_ms==0U);
+ }
+ puts("PASS: gravity trim coexists with coupled gains, freezes with either wheel rolling");
 }
 '''
 

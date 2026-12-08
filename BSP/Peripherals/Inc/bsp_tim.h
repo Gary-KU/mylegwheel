@@ -13,6 +13,9 @@ extern "C" {
 
 #include "main.h"
 
+#define BSP_BUZZER_COUNTER_HZ 1000000U
+#define BSP_HEATER_PWM_SCALE   10000U
+
 extern TIM_HandleTypeDef htim3;
 extern TIM_HandleTypeDef htim12;
 

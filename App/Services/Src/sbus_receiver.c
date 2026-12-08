@@ -10,6 +10,7 @@
 #define SBUS_DMA_BYTES 64U
 #define SBUS_RX_QUEUE_DEPTH 8U
 #define SBUS_RECOVERY_PERIOD_MS 20U
+#define SBUS_DEBUG_PERIOD_MS 20U
 
 typedef struct {
     uint32_t received_ms;
@@ -198,6 +199,9 @@ static void SBUS_ProcessChunk(const SbusRxChunk *chunk)
     uint32_t index;
     SbusFrame frame;
     if (chunk->epoch != transport_epoch) return;
+    const uint32_t queue_delay_ms = HAL_GetTick() - chunk->received_ms;
+    if (queue_delay_ms > counters.max_queue_delay_ms)
+        counters.max_queue_delay_ms = queue_delay_ms;
     g_sbus_debug.last_rx_length = chunk->length;
     memset((void *)g_sbus_debug.last_rx_data, 0, sizeof(g_sbus_debug.last_rx_data));
     memcpy((void *)g_sbus_debug.last_rx_data, chunk->bytes,
@@ -217,6 +221,7 @@ static void SBUS_ProcessChunk(const SbusRxChunk *chunk)
             snapshot.state.frame = frame;
             snapshot.state.received_ms = chunk->received_ms;
             snapshot.state.link_ok = !frame.frame_lost && !frame.failsafe;
+            snapshot.state.reject_mask = 0U; /* Recomputed by SBUS_GetState. */
             snapshot.epoch = chunk->epoch;
             if ((uint32_t)(HAL_GetTick() - chunk->received_ms) <= SBUS_TIMEOUT_MS) {
                 SbusAxisCalibration calibration[SBUS_STICK_COUNT];
@@ -279,6 +284,7 @@ static void SBUS_DebugUpdate(void)
 static void SBUS_Task(void *argument)
 {
     SbusRxChunk chunk;
+    uint32_t last_debug_ms = HAL_GetTick() - SBUS_DEBUG_PERIOD_MS;
     (void)argument;
     recovery_pending = 1U;
     for (;;) {
@@ -291,17 +297,29 @@ static void SBUS_Task(void *argument)
                 continue;
             }
         }
-        SBUS_DebugUpdate();
         if (xQueueReceive(rx_queue, &chunk, pdMS_TO_TICKS(SBUS_RECOVERY_PERIOD_MS)) == pdPASS) {
-            SBUS_ProcessChunk(&chunk);
+            /* Publish queued receiver data before refreshing the Watch mirror.
+             * Abort the drain on transport invalidation so recovery can flush
+             * the old epoch before decoding any more bytes. */
+            do {
+                if (recovery_pending) break;
+                SBUS_ProcessChunk(&chunk);
+            } while (xQueueReceive(rx_queue, &chunk, 0U) == pdPASS);
+        }
+        if (recovery_pending) continue;
+        const uint32_t now = HAL_GetTick();
+        if ((uint32_t)(now - last_debug_ms) >= SBUS_DEBUG_PERIOD_MS) {
+            last_debug_ms = now;
+            SBUS_DebugUpdate();
         }
     }
 }
 
 void SBUS_Task_Create(void)
 {
-    /* IMU priority 4, SBUS 3, USB telemetry 2, feedback 1. */
-    if (xTaskCreate(SBUS_Task, "sbus_rx", 384U, NULL, 3U, NULL) != pdPASS) Error_Handler();
+    /* CAN RX (6) keeps its release deadline; SBUS wakes ahead of the
+     * wheel/IMU tasks (4), including consecutive overdue control cycles. */
+    if (xTaskCreate(SBUS_Task, "sbus_rx", 384U, NULL, 5U, NULL) != pdPASS) Error_Handler();
 }
 
 uint8_t SBUS_GetState(SbusState *state)
@@ -312,12 +330,18 @@ uint8_t SBUS_GetState(SbusState *state)
     if (state_queue == NULL || xQueuePeek(state_queue, &snapshot, 0U) != pdPASS) {
         memset(state, 0, sizeof(*state));
         state->frame.failsafe = 1U;
+        state->reject_mask = SBUS_REJECT_NO_FRAME;
     } else {
         *state = snapshot.state;
-        /* 取用时重新检查硬件、代次和帧龄，历史有效帧不能维持当前解锁条件。 */
-        state->link_ok = snapshot.state.link_ok && rx_active && BSP_SBUS_IsReceiving() &&
-            snapshot.epoch == transport_epoch &&
-            (uint32_t)(HAL_GetTick() - snapshot.state.received_ms) <= SBUS_TIMEOUT_MS;
+        /* Diagnose every rejected condition on the same safety snapshot. */
+        state->reject_mask = (state->frame.frame_lost ? SBUS_REJECT_FRAME_LOST : 0U) |
+            (state->frame.failsafe ? SBUS_REJECT_FAILSAFE : 0U) |
+            (!rx_active ? SBUS_REJECT_RX_INACTIVE : 0U) |
+            (!BSP_SBUS_IsReceiving() ? SBUS_REJECT_RX_HARDWARE : 0U) |
+            (snapshot.epoch != transport_epoch ? SBUS_REJECT_TRANSPORT_EPOCH : 0U) |
+            ((uint32_t)(HAL_GetTick() - state->received_ms) > SBUS_TIMEOUT_MS ?
+                SBUS_REJECT_STALE : 0U);
+        state->link_ok = snapshot.state.link_ok && !state->reject_mask;
     }
     taskEXIT_CRITICAL();
     return state->link_ok;

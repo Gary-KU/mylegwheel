@@ -23,6 +23,15 @@ static uint32_t triggered,trigger_tick,trigger_reason,off_since,off_tracking;
 static uint32_t tail_stopped;
 static uint32_t parking_goal_valid;
 static float parking_goal;
+#if LQR_PARKING_TRACE_ENABLED
+typedef char ParkingTraceLayout[sizeof(LqrParkingTraceRow)==80U &&
+    offsetof(LqrParkingTrace,rows)==32U && sizeof(LqrParkingTrace)<=60U*1024U ? 1 : -1];
+volatile LqrParkingTrace g_lqr_parking_trace
+    __attribute__((section(".bss.lqr_parking_trace"),aligned(32)));
+extern volatile float g_id3_parking_stiction_nm;
+static uint32_t parking_last_sample_ms;
+static unsigned parking_wait_for_disarm;
+#endif
 
 uint32_t LqrStartupRecord_CRC32(uint32_t crc,const void *bytes,uint32_t size)
 {
@@ -58,6 +67,17 @@ static unsigned outputs_off(void)
 void LqrStartupRecord_Init(void)
 {
     if(initialized) return;
+#if LQR_PARKING_TRACE_ENABLED
+    /* The AXI parking buffer is uninitialized RAM. Publish a new header only. */
+    g_lqr_parking_trace.magic=0U;
+    g_lqr_parking_trace.row_bytes=sizeof(LqrParkingTraceRow);
+    g_lqr_parking_trace.state=LQR_PARKING_WAITING;
+    g_lqr_parking_trace.pre_count=g_lqr_parking_trace.pre_next=0U;
+    g_lqr_parking_trace.post_count=g_lqr_parking_trace.trigger_tick_ms=0U;
+    g_lqr_parking_trace.generation=0U;
+    parking_wait_for_disarm=0U;
+    g_lqr_parking_trace.magic=LQR_PARKING_TRACE_MAGIC;
+#endif
     LqrRecordHeader saved;
     if(LqrRecordStorage_Load(&saved)) {
         g_lqr_record_data.header=saved;
@@ -77,8 +97,16 @@ void LqrStartupRecord_Init(void)
 }
 void LqrStartupRecord_Begin(const WheelLegDebug *state)
 {
+    unsigned ready=g_lqr_record.state==LQR_RECORD_READY;
+#if LQR_RECORD_BUILD_ID == LQR_RECORD_STARTUP_IO_BUILD_ID
+    /* A completed Flash record may remain readable while the next physical
+     * CH5 launch records in RAM. Keep unsaved/frozen records intact. */
+    ready |= g_lqr_record.state==LQR_RECORD_SAVED && g_robot_control.enable &&
+        g_robot_control.remote_enable && g_robot_control.remote_link_ok &&
+        g_robot_control.remote_switch_on && g_robot_control.remote_status==4U;
+#endif
     if(!initialized || !state || !g_lqr_record.enable ||
-       g_lqr_record.state!=LQR_RECORD_READY || g_lqr_record.storage_busy) return;
+       !ready || g_lqr_record.storage_busy) return;
     LqrRecordHeader h={0};
     h.magic=LQR_RECORD_MAGIC;h.version=LQR_RECORD_VERSION;h.build_id=LQR_RECORD_BUILD_ID;
     h.row_bytes=sizeof(LqrRecordRow);h.capacity=LQR_RECORD_ROWS;
@@ -148,9 +176,101 @@ static void freeze(uint32_t reason)
     g_lqr_record.state=LQR_RECORD_FROZEN;
     if(g_lqr_record.auto_save) g_lqr_record.save_request=1U;
 }
+#if LQR_PARKING_TRACE_ENABLED
+static void parking_trace_capture(const WheelLegDebug *state)
+{
+    volatile LqrParkingTrace *trace=&g_lqr_parking_trace;
+    const RobotMotionCommand command=g_robot_motion.command;
+    const unsigned active=g_robot_control.enable!=0U;
+    const unsigned balance=active && g_robot_control.startup_phase==ROBOT_STARTUP_BALANCE;
+    const unsigned neutral=balance && g_robot_motion.input_neutral;
+
+    if(!active) parking_wait_for_disarm=0U;
+    if(trace->state!=LQR_PARKING_POST && trace->state!=LQR_PARKING_PRE) {
+        if(parking_wait_for_disarm || !active || g_robot_control.startup_phase==ROBOT_STARTUP_OFF) return;
+        trace->state=LQR_PARKING_PRE;
+        trace->pre_count=trace->pre_next=trace->post_count=0U;
+        trace->trigger_tick_ms=0U;
+        ++trace->generation;
+    }
+    if(trace->state==LQR_PARKING_PRE && !active) {
+        trace->state=LQR_PARKING_WAITING;
+        return;
+    }
+
+    LqrParkingTraceRow row;
+    const uint32_t now=HAL_GetTick();
+    const unsigned trigger=trace->state==LQR_PARKING_PRE && neutral;
+    if(trigger) {
+        trace->trigger_tick_ms=now;
+        trace->state=LQR_PARKING_POST;
+    }
+    const unsigned post=trace->state==LQR_PARKING_POST;
+    const uint32_t elapsed=now-trace->trigger_tick_ms;
+    const unsigned finished=post && (!active || elapsed>=5000U);
+    /* Capture the first centered balance row and final row immediately. Keep the first
+     * 600 ms at control cadence, then decimate to fit the five-second window. */
+    const uint32_t sample_ms=post && elapsed>=600U ? 12U : 2U;
+    if(!trigger && !finished && (post || trace->pre_count) &&
+       now-parking_last_sample_ms<sample_ms) return;
+
+    row.imu_sample_rtos_tick=state->imu_sample_rtos_tick;
+    row.flags=(active?LQR_PARKING_ACTIVE:0U) | (neutral?LQR_PARKING_NEUTRAL:0U) |
+              (state->imu_valid?LQR_PARKING_IMU_VALID:0U) |
+              (balance?LQR_PARKING_BALANCE:0U) |
+              (g_robot_motion.neutral_ready?LQR_PARKING_DRIVE_READY:0U) |
+              (g_robot_motion.drive_released?LQR_PARKING_DRIVE_RELEASED:0U) |
+              (g_robot_motion.startup_quiet_ms<<LQR_PARKING_QUIET_MS_SHIFT);
+    /* Signed tenths of a mN*m in the otherwise unused flags byte. */
+    int32_t assist=(int32_t)roundf(g_id3_parking_stiction_nm*10000.0f);
+    row.flags|=(uint32_t)(uint8_t)assist<<LQR_PARKING_STICTION_SHIFT;
+    row.pitch_rad=state->imu_valid ? state->body_pitch_rad : NAN;
+    row.pitch_rate_rad_s=state->imu_valid ? state->body_pitch_rate_rad_s : NAN;
+    row.requested_forward_m_s=active ? command.requested_forward_m_s : NAN;
+    const unsigned ids[2]={WHEEL_LEFT_CAN_ID,WHEEL_RIGHT_CAN_ID};
+    taskENTER_CRITICAL();
+    row.tick_ms=HAL_GetTick();
+    for(unsigned side=0;side<2U;++side) {
+        const volatile MotorFocNode *n=&g_motor_foc.node[ids[side]-1U];
+        LqrParkingWheelSample *wheel=&row.wheel[side];
+        const uint32_t age=row.tick_ms-n->fast_ms;
+        const unsigned valid=n->fast_valid && n->fast_seen && n->epoch==g_motor_foc.transport_epoch &&
+            age<=MOTOR_FOC_FAST_TIMEOUT_MS;
+        wheel->fast_rx_tick_ms=n->fast_ms;
+        wheel->fast_count=n->fast_count;
+        wheel->angle_rad=valid ? n->fast_angle_rad : NAN;
+        wheel->speed_rad_s=valid && !n->fast_speed_clipped ? n->fast_speed_rad_s : NAN;
+        wheel->requested_iq_a=active ? n->requested_iq_a : 0.0f;
+        wheel->applied_iq_a=active ? n->applied_iq_a : 0.0f;
+        wheel->actual_iq_a=valid ? n->fast_iq_a : NAN;
+        if(valid) row.flags|=LQR_PARKING_LEFT_FAST_VALID<<side;
+    }
+    taskEXIT_CRITICAL();
+
+    if(trigger) trace->trigger_tick_ms=row.tick_ms;
+    parking_last_sample_ms=row.tick_ms;
+    if(!post) {
+        trace->rows[trace->pre_next]=row;
+        trace->pre_next=(trace->pre_next+1U)%LQR_PARKING_TRACE_PRE_ROWS;
+        if(trace->pre_count<LQR_PARKING_TRACE_PRE_ROWS) ++trace->pre_count;
+        return;
+    }
+    trace->rows[LQR_PARKING_TRACE_PRE_ROWS+trace->post_count]=row;
+    ++trace->post_count;
+    if(finished || trace->post_count==LQR_PARKING_TRACE_ROWS-LQR_PARKING_TRACE_PRE_ROWS) {
+        parking_wait_for_disarm=active;
+        trace->state=LQR_PARKING_FROZEN;
+    }
+}
+#endif
+
 void LqrStartupRecord_Capture(const WheelLegDebug *state)
 {
-    if(!state || g_lqr_record.state!=LQR_RECORD_RUNNING) return;
+    if(!state) return;
+#if LQR_PARKING_TRACE_ENABLED
+    if(initialized) parking_trace_capture(state);
+#endif
+    if(g_lqr_record.state!=LQR_RECORD_RUNNING) return;
     unsigned active=g_robot_control.enable!=0U;
     /* A fresh launch during the observation tail belongs to another run.
      * Keep the first run and its stopped rows, excluding the new launch even
@@ -166,6 +286,11 @@ void LqrStartupRecord_Capture(const WheelLegDebug *state)
      * every stopped frame as urgent would consume the tail at task rate. */
     unsigned urgent=!triggered && (!active || fault);
     uint32_t sample_period=triggered ? LQR_RECORD_TAIL_PERIOD_MS : LQR_RECORD_PERIOD_MS;
+#if LQR_RECORD_BUILD_ID == LQR_RECORD_STARTUP_IO_BUILD_ID
+    if(!triggered) sample_period=
+        (uint32_t)(state->tick_ms-g_lqr_record_data.header.start_tick_ms)<LQR_RECORD_STARTUP_FAST_MS ?
+        0U : LQR_RECORD_RUNNING_PERIOD_MS;
+#endif
     if(!urgent && (uint32_t)(state->tick_ms-last_tick)<sample_period) return;
     if(g_lqr_record.count>=LQR_RECORD_ROWS) { freeze(LQR_RECORD_FULL);return; }
     last_tick=state->tick_ms;
@@ -257,11 +382,21 @@ void LqrStartupRecord_Capture(const WheelLegDebug *state)
     row.feedback_detail=state->feedback_detail;row.feedback_motor_id=state->feedback_motor_id;row.feedback_ms=state->feedback_ms;
     row.raw_ch4=g_robot_raw_ch4;
     row.leg_target_applied_m=g_dual_hold.target_applied_m;
+    row.stop_source=g_robot_control.stop_source;
+    row.sbus_ch5_raw=g_robot_control.remote_ch5_raw;
+    row.sbus_reject_mask=g_robot_control.sbus_reject_mask;
+    row.sbus_frame_count=g_robot_control.sbus_frame_count;
+    row.sbus_age_ms=g_robot_control.sbus_age_ms;
     for (unsigned i=0;i<6;++i) row.foc_actual_iq_a[i]=NAN;
 #if MYLEGWHEEL_A1_CURRENT
     const unsigned node_ids[6]={1,2,3,5,6,7};
     taskENTER_CRITICAL();
     uint32_t sample_now=HAL_GetTick();
+#if LQR_RECORD_BUILD_ID == LQR_RECORD_STARTUP_IO_BUILD_ID
+    if(row.stop_source==ROBOT_STOP_CAN_TX && g_motor_foc_failure.valid &&
+       (int32_t)(g_motor_foc_failure.tick_ms-g_lqr_record_data.header.start_tick_ms)>=0)
+        row.can_stop=(g_motor_foc_failure.reason&UINT16_MAX)|(g_motor_foc_failure.node_id<<16);
+#endif
     for (unsigned i=0;i<6;++i) {
         unsigned slot=node_ids[i]-1U;const volatile MotorFocNode *n=&g_motor_foc.node[slot];
         uint32_t age=sample_now-n->fast_ms;

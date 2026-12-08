@@ -267,6 +267,7 @@ static void observe(WheelLegDebug *out, uint32_t control_tick)
     if (IMU_GetSample(&imu) && isfinite(imu.attitude_deg[BODY_PITCH_AXIS]) &&
         isfinite(imu.gyro_rad_s[0]) && isfinite(imu.gyro_rad_s[1]) && isfinite(imu.gyro_rad_s[2])) {
         out->imu_valid = 1U;
+        out->imu_sample_rtos_tick = imu.tick;
         out->body_pitch_rad = BODY_PITCH_DIRECTION * imu.attitude_deg[BODY_PITCH_AXIS] * DEG_TO_RAD;
         for (unsigned axis = 0U; axis < 3U; ++axis) out->gyro_rad_s[axis] = imu.gyro_rad_s[axis];
     } else feedback_error(out, WHEEL_LEG_FEEDBACK_IMU, 0U, 0U);

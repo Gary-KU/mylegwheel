@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = r"""
 #include "runtime.h"
 #include "motor_foc.c"
-_Static_assert(MOTOR_FOC_TARGET_PERIOD_MS == 3U, "vehicle control period");
+_Static_assert(MOTOR_FOC_TARGET_PERIOD_MS == 2U, "vehicle control period");
 _Static_assert(MOTOR_FOC_COMMAND_PERIOD_MS == 2U, "CAN group period");
 _Static_assert(GROUP_TARGET_LIMIT_MS == 7U && GROUP_RELEASE_LIMIT_MS == 8U,
                "vehicle target age and release protection");
@@ -134,13 +134,40 @@ static void deadline_still_stops(void)
     assert(g_motor_foc_phase_tx.late_reference[0] == 6U);
     assert(g_motor_foc_phase_tx.missed_phase == 1U);
     assert(g_motor_foc_phase_tx.stale_target == 0U);
+    assert(g_motor_foc_phase_tx.deadline_group == 0U);
+    assert(g_motor_foc_phase_tx.deadline_release_age_ms == 8U);
+}
+
+static void target_freshness_still_stops(void)
+{
+    reset();
+    publish(1000U);
+    reference(1100U, 1U, 50U);
+    reference(2100U, 2U, 50U);
+    publish(5000U); /* A 4 ms iteration must not add another control period. */
+    assert(g_motor_foc_phase_tx.max_publish_gap_ms[0] == 4U);
+    assert(g_motor_foc_phase_tx.max_publish_gap_ms[1] == 4U);
+    reference(5100U, 3U, 50U);
+    reference(6100U, 4U, 50U);
+    reference(11100U, 5U, 50U);
+    expect_frame(5U, 0U, 2U);
+    assert(!g_motor_foc.stop_request);
+    reference(12000U, 6U, 50U);
+    assert(frame_count == 5U && g_motor_foc.stop_request == 1U);
+    assert(g_motor_foc_failure.reason == MOTOR_FOC_FAILURE_TX_DEADLINE);
+    assert(g_motor_foc_phase_tx.stale_target == 1U);
+    assert(g_motor_foc_phase_tx.missed_phase == 0U);
+    assert(g_motor_foc_phase_tx.deadline_group == 1U);
+    assert(g_motor_foc_phase_tx.deadline_target_age_ms == 7U);
+    assert(g_motor_foc_phase_tx.deadline_release_age_ms == 6U);
 }
 
 int main(void)
 {
     retry_owed_group();
     deadline_still_stops();
-    puts("PASS: late ID1 references send nothing, preserve the pending group, and still stop at 8 ms");
+    target_freshness_still_stops();
+    puts("PASS: late anchors retain phase, 7 ms stale targets and 8 ms missed releases still stop");
     return 0;
 }
 """

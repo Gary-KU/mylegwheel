@@ -70,7 +70,7 @@ HAL_StatusTypeDef HAL_InitTick(uint32_t TickPriority)
 
   /* TIMPRE=0: APB DIV1/2 -> HCLK, otherwise 2*PCLK.
      TIMPRE=1: APB DIV1/2/4 -> HCLK, otherwise 4*PCLK.
-     In this board's APB2 DIV1 configuration, TIM1 is 64MHz, not 128MHz. */
+     With APB2 DIV2, TIM1 runs at HCLK (100 MHz) in either TIMPRE mode. */
   if ((RCC->CFGR & RCC_CFGR_TIMPRE) == 0U)
   {
     uwTimclock = (clkconfig.APB2CLKDivider == RCC_APB2_DIV1 ||

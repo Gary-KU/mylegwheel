@@ -472,7 +472,9 @@ static void CAN_Rx_Task(void *argument)
 
 void CAN_Task_Create(void)
 {
-    if (xTaskCreate(CAN_Rx_Task, "can_rx", 384U, NULL, 5U, &can_rx_task_handle) != pdPASS) {
+    /* ID 1 FAST reception releases the CAN current frame. Preserve highest
+     * task priority when SBUS wakes during the same control cycle. */
+    if (xTaskCreate(CAN_Rx_Task, "can_rx", 384U, NULL, 6U, &can_rx_task_handle) != pdPASS) {
         Error_Handler();
     }
 }

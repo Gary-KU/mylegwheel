@@ -28,8 +28,7 @@ static DMA_HandleTypeDef led_dma;
 static uint8_t led_frame[LED_BUFFER_BYTES]
     __attribute__((section(".led_dma"), aligned(32)));
 static TickType_t led_started;
-static uint32_t buzzer_counter_hz;
-volatile BoardFeedbackDebug g_board_feedback = {.buzzer_enable = BOARD_FEEDBACK_BUZZER_ENABLED};
+volatile BoardFeedbackDebug g_board_feedback = {.buzzer_enable = BOARD_FEEDBACK_STATUS_SOUND};
 
 typedef struct {
     uint32_t remote_enable, remote_status, enable, status, phase, ready;
@@ -158,7 +157,7 @@ static void Buzzer_SetFrequency(uint16_t frequency_hz)
     (void)HAL_TIM_PWM_Stop(&htim12, TIM_CHANNEL_2);
     __HAL_TIM_SET_COMPARE(&htim12, TIM_CHANNEL_2, 0U);
     if (frequency_hz == 0U) return;
-    period = (buzzer_counter_hz + frequency_hz / 2U) / frequency_hz;
+    period = (BSP_BUZZER_COUNTER_HZ + frequency_hz / 2U) / frequency_hz;
     if (period < 2U) period = 2U;
     if (period > 65536U) period = 65536U;
     __HAL_TIM_SET_AUTORELOAD(&htim12, period - 1U);
@@ -221,15 +220,12 @@ void BoardFeedback_Init(void)
     led_spi.Init.IOSwap = SPI_IO_SWAP_DISABLE;
     if (HAL_SPI_Init(&led_spi) != HAL_OK) Error_Handler();
     /* STM32H7 DMA completion enables SPI EOT: both IRQs are required. */
-    HAL_NVIC_SetPriority(DMA1_Stream0_IRQn, 6U, 0U);
+    HAL_NVIC_SetPriority(DMA1_Stream0_IRQn, 8U, 0U);
     HAL_NVIC_EnableIRQ(DMA1_Stream0_IRQn);
-    HAL_NVIC_SetPriority(SPI1_IRQn, 6U, 0U);
+    HAL_NVIC_SetPriority(SPI1_IRQn, 8U, 0U);
     HAL_NVIC_EnableIRQ(SPI1_IRQn);
 
     MX_TIM12_Init();
-    buzzer_counter_hz = HAL_RCC_GetPCLK1Freq() / (htim12.Init.Prescaler + 1U);
-    /* Current clock tree: APB1 /1, TIMPRE=0, TIM12 clock = PCLK1 = 64 MHz. */
-    if ((RCC->D2CFGR & RCC_D2CFGR_D2PPRE1) != 0U) buzzer_counter_hz *= 2U;
     Buzzer_SetFrequency(0U);
     LED_Set(0U, 0U, 20U, 0U);
 }
@@ -243,7 +239,7 @@ static void BoardFeedback_Task(void *argument)
     uint32_t note_index = 0U;
     uint16_t applied_frequency=0U;
     (void)argument;
-    if (BOARD_FEEDBACK_BUZZER_ENABLED) {
+    if (BOARD_FEEDBACK_STARTUP_SOUND) {
         applied_frequency=startup_notes[0].frequency_hz;
         Buzzer_SetFrequency(applied_frequency);
     }
@@ -264,10 +260,10 @@ static void BoardFeedback_Task(void *argument)
         g_board_feedback.flash_count=status>=BOARD_FEEDBACK_REMOTE_WAIT && status<=BOARD_FEEDBACK_FAULT ?
                                      (uint32_t)status : 0U;
         Feedback_Pattern(status,(uint32_t)(now-state_tick)*portTICK_PERIOD_MS,
-                         BOARD_FEEDBACK_BUZZER_ENABLED && g_board_feedback.buzzer_enable,
+                         BOARD_FEEDBACK_STATUS_SOUND && g_board_feedback.buzzer_enable,
                          &red,&green,&blue,&frequency);
 
-        if (BOARD_FEEDBACK_BUZZER_ENABLED) {
+        if (BOARD_FEEDBACK_STARTUP_SOUND) {
             /* Catch up after preemption, so task delays cannot stretch the melody. */
             while (startup_notes[note_index].duration_ms != 0U &&
                    (TickType_t)(now - note_tick) >= pdMS_TO_TICKS(startup_notes[note_index].duration_ms)) {
@@ -276,10 +272,11 @@ static void BoardFeedback_Task(void *argument)
                 applied_frequency=startup_notes[note_index].frequency_hz;
                 Buzzer_SetFrequency(applied_frequency);
             }
-            if (startup_notes[note_index].duration_ms==0U && frequency!=applied_frequency) {
-                applied_frequency=frequency;
-                Buzzer_SetFrequency(applied_frequency);
-            }
+        }
+        if ((!BOARD_FEEDBACK_STARTUP_SOUND || startup_notes[note_index].duration_ms==0U) &&
+            frequency!=applied_frequency) {
+            applied_frequency=frequency;
+            Buzzer_SetFrequency(applied_frequency);
         }
         g_board_feedback.frequency_hz=applied_frequency;
         LED_Set(red, green, blue, now);

@@ -3,7 +3,7 @@
 Wheel and IMU feedback are prescribed independently of controller output.
 These are command/permission checks, not a prediction of physical braking or
 evidence that the robot can balance, stop, or follow a ground trajectory.
-The parked rolling restart uses the production servo default. Other cases
+The startup parking hold uses the production servo default. Other cases
 disable the coupled servo to isolate reference lifecycle checks.
 """
 import ast
@@ -102,23 +102,47 @@ static void fixed_goal(float goal) {
  assert(g_balance.parking_target_m==goal);
  assert(g_balance_motion_reference.goal_m==goal);
 }
-static void rolling_restart(float sign) {
+static void startup_parking_hold(float sign) {
  configure(0);
  g_balance_servo.enable=BALANCE_NATIVE_SERVO_ENABLE;
  arm();
- velocity(sign*.15f);
- for(unsigned n=0;n<100;++n)active_step();
- assert(g_balance.position_locked && g_balance_motion_reference.phase==BALANCE_MOTION_PARKED);
- const float before=g_balance.reference[2];
- assert(fabsf(g_balance.state[2]-before)>.05f);
+ assert(g_robot_motion.startup_quiet_ms==200U && !g_robot_motion.drive_released);
+ const float goal=g_balance.parking_target_m;
+
+ /* The average hides opposing wheel motion. The completed dwell must be
+  * revoked while either wheel rolls, before the first drive request. */
+ motors[WHEEL_LEFT_CAN_ID-1].speed_rad_s=sign*.08f/WHEEL_RADIUS_M;
+ motors[WHEEL_RIGHT_CAN_ID-1].speed_rad_s=sign*.08f/WHEEL_RADIUS_M;
  motion_sticks.forward=sign;
+ active_step();fixed_goal(goal);
+ assert(g_robot_motion.startup_quiet_ms==0 && !g_robot_motion.neutral_ready);
+ assert(!g_robot_motion.drive_released && g_robot_motion.command.forward_m_s==0);
+
+ velocity(0);
+ for(unsigned n=0;n<50U;++n){active_step();fixed_goal(goal);}
+ assert(!g_robot_motion.drive_released && !g_robot_motion.neutral_ready);
+ motion_sticks.forward=0;
+ for(unsigned n=0;n<40U;++n){active_step();fixed_goal(goal);}
+ assert(g_robot_motion.startup_quiet_ms==195U && !g_robot_motion.neutral_ready);
+ active_step();fixed_goal(goal);
+ assert(g_robot_motion.startup_quiet_ms==200U && g_robot_motion.neutral_ready);
+ assert(!g_robot_motion.drive_released && g_balance.position_locked);
+ velocity(sign*.05f);
+ active_step();fixed_goal(goal);
+ assert(g_robot_motion.startup_quiet_ms==200U && g_robot_motion.neutral_ready);
+ motion_sticks.forward=sign;
+ active_step();fixed_goal(goal);
+ assert(g_robot_motion.startup_quiet_ms==200U && g_robot_motion.neutral_ready);
+ assert(!g_robot_motion.drive_released && g_robot_motion.command.forward_m_s==0);
+ velocity(0);
  active_step();
- assert(g_robot_motion.command.requested_forward_m_s*sign>0);
+ assert(g_robot_motion.drive_released && g_robot_motion.command.requested_forward_m_s*sign>0);
  assert(g_balance_motion_reference.phase==BALANCE_MOTION_TRACKING && !g_balance.position_locked);
  assert(fabsf(g_balance.reference[3]-sign*.002f)<1e-6f);
- assert(fabsf(g_balance.reference[2]-before)<=.002001f);
  disarm();
+ assert(!g_robot_motion.drive_released && !g_robot_motion.startup_quiet_ms);
 }
+
 static void resume_neutral_brake(float sign, unsigned reverse_pulse) {
  configure(0);
  g_balance_servo.enable=BALANCE_NATIVE_SERVO_ENABLE;
@@ -147,7 +171,7 @@ static void resume_neutral_brake(float sign, unsigned reverse_pulse) {
   velocity(0);
   for(unsigned n=0;n<dwell_frames();++n){active_step();fixed_goal(goal);}
  } else {
-  assert(g_balance.reference[2]==before_x);
+  assert(fabsf(g_balance.reference[2]-before_x)<=.002001f);
  }
  assert(g_balance_motion_reference.phase==BALANCE_MOTION_TRACKING && g_balance.reference[3]==0);
  before_x=g_balance.reference[2];
@@ -168,6 +192,9 @@ static void resume_neutral_brake(float sign, unsigned reverse_pulse) {
  }
  disarm();
 }
+static unsigned neutral_dwell_frames(void) {
+ return (unsigned)ceilf(BALANCE_NEUTRAL_CAPTURE_DWELL_S/.005f-1e-5f);
+}
 static void neutral_stop(float sign) {
  cruise(sign);
  float goal=g_balance.parking_target_m;
@@ -182,17 +209,19 @@ static void neutral_stop(float sign) {
   active_step();fixed_goal(goal);
   assert(sign*g_balance.reference[3]>=0 && g_balance.motion_braking);
  }
- assert(g_balance.reference[3]==0 && g_balance.position_locked);
+ assert(g_balance.reference[3]==0 && !g_balance.position_locked);
  assert(g_balance_motion_reference.quiet_s==0);
  assert(fabsf(g_balance.state[2]-goal)>.20f); /* Goal did not follow measured coasting. */
  velocity(0);
- for(unsigned n=0;n+1<dwell_frames();++n) {
-  active_step();fixed_goal(goal);assert(g_balance.motion_braking);
+ for(unsigned n=0;n+1<neutral_dwell_frames();++n) {
+  active_step();fixed_goal(goal);assert(g_balance.motion_braking && !g_balance.position_locked);
   assert(fabsf(g_balance_motion_reference.quiet_s-(n+1)*.005f)<1e-6f);
  }
- active_step();fixed_goal(goal);
- assert(g_balance_motion_reference.phase==BALANCE_MOTION_PARKED);
- for(unsigned n=0;n<80;++n){active_step();fixed_goal(goal);assert(g_balance.reference[3]==0);}
+ active_step();
+ assert(g_balance_motion_reference.phase==BALANCE_MOTION_PARKED && g_balance.position_locked);
+ float settled_goal=g_balance.parking_target_m;
+ assert(settled_goal==g_balance.state[2] && fabsf(settled_goal-goal)>.20f);
+ for(unsigned n=0;n<80;++n){active_step();fixed_goal(settled_goal);assert(g_balance.reference[3]==0);}
  disarm();
 }
 static void reversal(float sign) {
@@ -254,6 +283,34 @@ static void turning_neutral_stop(float sign) {
  }
  assert(fabsf(g_robot_motion.command.turn_rad_s)<.02f);
  assert(fabsf(sign*(prior_speed-g_balance.reference[3])-.009f)<1e-6f);
+ for(unsigned n=0;n<100;++n) {
+  active_step();fixed_goal(goal);
+  assert(!g_balance.position_locked);
+ }
+ assert(g_balance.reference[3]==0 && g_balance_motion_reference.quiet_s==0);
+ velocity(0);
+ for(unsigned n=0;n+1<neutral_dwell_frames();++n) {
+  active_step();fixed_goal(goal);assert(!g_balance.position_locked);
+ }
+ active_step();
+ assert(g_balance.position_locked && g_balance.parking_target_m==g_balance.state[2]);
+ disarm();
+}
+static void release_during_reversal(float sign) {
+ cruise(sign);
+ float goal=g_balance.parking_target_m;
+ motion_sticks.forward=-sign;velocity(sign*.25f);
+ for(unsigned n=0;n<150;++n)active_step();
+ assert(g_balance.motion_braking && g_balance.reference[3]==0);
+ velocity(sign*.02f);
+ for(unsigned n=0;n<dwell_frames()/2;++n)active_step();
+ assert(g_balance_motion_reference.quiet_s>0);
+ motion_sticks.forward=0;velocity(0);
+ for(unsigned n=0;n+1<neutral_dwell_frames();++n) {
+  active_step();fixed_goal(goal);assert(!g_balance.position_locked);
+ }
+ active_step();
+ assert(g_balance.position_locked && g_balance.parking_target_m==g_balance.state[2]);
  disarm();
 }
 static void permissions(void) {
@@ -330,6 +387,27 @@ static void parked_velocity_taper(float sign) {
  assert(!g_balance.position_locked);
  assert(fabsf(g_balance.state[2]-g_balance.reference[2])<.10f);
  check_parking_gains(0);
+ velocity(0);
+ active_step();fixed_goal(goal);
+ velocity(-sign*.14f);
+ active_step();fixed_goal(goal);
+ assert(!g_balance.position_locked && g_balance_motion_reference.quiet_s==0);
+ check_parking_gains(BALANCE_NEUTRAL_REBOUND_RATE_REDUCTION);
+ disarm();
+}
+static void speed_scheduled_stop(float sign, float speed) {
+ configure(0);g_balance_servo.enable=BALANCE_NATIVE_SERVO_ENABLE;arm();
+ motion_sticks.forward=sign*speed/ROBOT_MOTION_DEFAULT_FORWARD_M_S;
+ active_step();
+ velocity(sign*speed);
+ for(unsigned n=0;n<220;++n)active_step();
+ float before=g_balance.reference[3];
+ motion_sticks.forward=0;
+ active_step();
+ const float expected=speed>.29f ? BALANCE_FAST_NEUTRAL_BRAKE_ACCEL_M_S2 :
+                                  BALANCE_MOTION_NEUTRAL_BRAKE_ACCELERATION_M_S2;
+ assert(fabsf(sign*(before-g_balance.reference[3])-expected*.005f)<1e-6f);
+ assert(!g_balance.position_locked && g_balance_motion_reference.phase==BALANCE_MOTION_BRAKING);
  disarm();
 }
 static void straight_neutral_capture(float sign) {
@@ -341,9 +419,11 @@ static void straight_neutral_capture(float sign) {
  for(unsigned n=0;n<160;++n) {
   active_step();fixed_goal(old_goal);
   assert(!g_balance.position_locked);
+  assert(fabsf(g_balance.reference[2]-g_balance.state[2])<1e-6f);
  }
  assert(g_balance.reference[3]==0);
- assert(fabsf(g_balance.reference[2]-old_goal)<=BALANCE_NEUTRAL_POSITION_RELIEF_M+1e-6f);
+ assert(fabsf(g_balance.state[2]-old_goal)>.02f);
+ assert(fabsf(g_balance.reference[2]-g_balance.state[2])<1e-6f);
  motors[WHEEL_LEFT_CAN_ID-1].speed_rad_s=-.08f/WHEEL_RADIUS_M;
  motors[WHEEL_RIGHT_CAN_ID-1].speed_rad_s=-.08f/WHEEL_RADIUS_M;
  for(unsigned n=0;n<60;++n) {
@@ -392,15 +472,20 @@ int main(void) {
  reversal(1);reversal(-1);
  puts("PASS: both reversals wait for actual low speed, reset noisy dwell and restart without a target jump");
  turning_neutral_stop(1);turning_neutral_stop(-1);
+ release_during_reversal(1);release_during_reversal(-1);
+ puts("PASS: release during reversal starts a fresh parking dwell and captures only after it completes");
  puts("PASS: brisk braking applies to straight accepted neutral, retaining the original rate during reversal and commanded or slewing turns");
- rolling_restart(1);rolling_restart(-1);
- puts("PASS: the default servo accepts either aligned rolling restart on the first tick with bounded references");
+ startup_parking_hold(1);startup_parking_hold(-1);
+ puts("PASS: startup holds a fixed parking goal, requires 200 ms of quiet wheels and accepts only a new deflection");
  for(int sign=-1;sign<=1;sign+=2) {
   resume_neutral_brake((float)sign,0);resume_neutral_brake((float)sign,1);
  }
  puts("PASS: the default servo rejoins aligned rolling after neutral; one accepted reverse pulse commits the full dwell");
  parked_velocity_taper(1);parked_velocity_taper(-1);
  puts("PASS: native PARKED reduces both wheel and swing velocity feedback near the goal, preserves low-speed/far gains and excludes BRAKING");
+ speed_scheduled_stop(1,.12f);speed_scheduled_stop(-1,.12f);
+ speed_scheduled_stop(1,.33f);speed_scheduled_stop(-1,.33f);
+ puts("PASS: a light release retains the original ramp and a fast release decelerates more gently");
  straight_neutral_capture(1);straight_neutral_capture(-1);
  puts("PASS: straight release waits for both wheels and pitch for 200 ms, captures position once, and keeps the applied reference continuous");
 

@@ -122,7 +122,7 @@ void vTaskDelay(TickType_t timeout) {
     assert(timeout == 1 && critical_depth == 0); ++delays; longjmp(escape, 1);
 }
 BaseType_t xTaskCreate(void (*task)(void *), const char *name, unsigned stack, void *arg, unsigned priority, TaskHandle_t *handle) {
-    assert(!strcmp(name, "can_rx") && stack == 384 && priority == 5 && arg == NULL);
+    assert(!strcmp(name, "can_rx") && stack == 384 && priority == 6 && arg == NULL);
     created_task = task; *handle = (void *)1; return pdPASS;
 }
 #include "CAN_SOURCE"

@@ -6,11 +6,18 @@
 
 #define SBUS_TIMEOUT_MS 100U
 
+enum {
+    SBUS_REJECT_NO_FRAME=1U, SBUS_REJECT_FRAME_LOST=2U, SBUS_REJECT_FAILSAFE=4U,
+    SBUS_REJECT_RX_INACTIVE=8U, SBUS_REJECT_RX_HARDWARE=16U,
+    SBUS_REJECT_TRANSPORT_EPOCH=32U, SBUS_REJECT_STALE=64U
+};
+
 typedef struct {
     SbusFrame frame;
     uint32_t received_ms; /* Timestamp captured in the DMA/IDLE ISR. */
     uint32_t frame_count;
     uint8_t link_ok;
+    uint8_t reject_mask; /* Diagnoses the same snapshot used by the controller. */
 } SbusState;
 
 typedef struct {
@@ -20,6 +27,7 @@ typedef struct {
     uint32_t queue_overflows;
     uint32_t restart_failures;
     uint32_t receiver_stalls; /* SW active but UART/DMA stopped. */
+    uint32_t max_queue_delay_ms; /* ISR arrival to task dequeue, since boot. */
 } SbusDiagnostics;
 
 typedef struct {

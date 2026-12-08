@@ -58,7 +58,7 @@ static void Buzzer_SetFrequency(uint16_t hz) {
     note_times[note_count++] = now_tick - boot_tick;
 }
 static void IMU_Task_Start(void) {
-    if (BOARD_FEEDBACK_BUZZER_ENABLED) assert(note_count == 1 && frequencies[0] != 0);
+    if (BOARD_FEEDBACK_STARTUP_SOUND) assert(note_count == 1 && frequencies[0] != 0);
     else assert(note_count == 0);
     ++released;
 }
@@ -147,7 +147,7 @@ static void check_task(uint32_t start, uint32_t stall) {
     imu_status = 0xFFU;
     if (setjmp(task_end) == 0) BoardFeedback_Task(NULL);
     assert(released == 1);
-    if (!BOARD_FEEDBACK_BUZZER_ENABLED) {
+    if (!BOARD_FEEDBACK_STARTUP_SOUND) {
         assert(note_count == 0 && g_board_feedback.frequency_hz == 0);
         return;
     }
@@ -200,12 +200,13 @@ static void check_alarms(uint32_t start) {
     g_robot_control=(RobotControlDebug){.remote_enable=1,.remote_status=3};
     if(setjmp(task_end)==0) BoardFeedback_Task(NULL);
     assert(released==1 && g_board_feedback.frequency_hz==0);
-    if (!BOARD_FEEDBACK_BUZZER_ENABLED) {
-        assert(note_count==0);
-        return;
+    const unsigned start_note = BOARD_FEEDBACK_STARTUP_SOUND ? 0U : 6U;
+    const unsigned end_note = BOARD_FEEDBACK_STATUS_SOUND ? sizeof(expected_hz)/sizeof(expected_hz[0]) : 6U;
+    assert(note_count==end_note-start_note);
+    for(unsigned n=0;n<note_count;n++) {
+        assert(frequencies[n]==expected_hz[start_note+n]);
+        assert(note_times[n]==expected_ms[start_note+n]);
     }
-    assert(note_count==sizeof(expected_hz)/sizeof(expected_hz[0]));
-    for(unsigned n=0;n<note_count;n++) {assert(frequencies[n]==expected_hz[n]);assert(note_times[n]==expected_ms[n]);}
     assert(g_board_feedback.frequency_hz==0);
 }
 int main(void) {
@@ -218,9 +219,8 @@ int main(void) {
     check_task(0xFFFFFFE0U, 0); /* Tick wrap during first note. */
     check_task(0, 1); /* Task preemption beyond end of startup melody. */
     check_classify();check_patterns();check_alarms(0);check_alarms(0xFFFFF000U);
-    puts(BOARD_FEEDBACK_BUZZER_ENABLED ?
-         "PASS: startup melody, alarm cadence, LED status, IMU startup and tick wrap" :
-         "PASS: muted startup and alarms, LED status, IMU startup and tick wrap");
+    printf("PASS: startup sound %d, status sound %d, LED status, IMU startup and tick wrap\n",
+           BOARD_FEEDBACK_STARTUP_SOUND, BOARD_FEEDBACK_STATUS_SOUND);
     return 0;
 }
 '''
@@ -232,8 +232,10 @@ with tempfile.TemporaryDirectory(prefix="board_feedback_test_") as folder:
     temp = Path(folder)
     test_c = temp / "feedback.c"
     test_c.write_text(harness)
-    exe = temp / "verify.exe"
-    for flags in ([], ["-DBOARD_FEEDBACK_BUZZER_ENABLED=1"]):
+    for startup, status in ((0, 0), (1, 1), (0, 1), (1, 0)):
+        exe = temp / f"verify_{startup}_{status}.exe"
+        flags = [f"-DBOARD_FEEDBACK_STARTUP_SOUND={startup}",
+                 f"-DBOARD_FEEDBACK_STATUS_SOUND={status}"]
         subprocess.run(["gcc", "-std=c99", "-Wall", "-Wextra", "-Werror", *flags,
                         "-I", str(root / "App/Services/Inc"), "-I", str(root / "App/Tasks/Inc"),
                         "-I", str(root / "Control/WheelLeg/Inc"), "-I", str(root / "App/Protocol/Inc"),

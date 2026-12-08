@@ -88,13 +88,16 @@ static void WheelLeg_Task(void *argument)
     TickType_t last = xTaskGetTickCount();
     TickType_t last_stack_sample = last;
     uint32_t stack_sampled = 0U;
-#if WHEEL_LEG_CONTROL_PERIOD_MS == 3U || WHEEL_LEG_CONTROL_PERIOD_MS == 5U
+#if WHEEL_LEG_CONTROL_PERIOD_MS == 2U && !MOTOR_FOC_GROUP_BENCH
+    uint32_t defer_midpoint = 0U;
+#elif WHEEL_LEG_CONTROL_PERIOD_MS == 5U
     uint32_t extra_observation = 1U;
 #endif
     (void)argument;
     runtime_counter_init();
     for (;;) {
         uint32_t started = runtime_counter_read();
+        const TickType_t period = pdMS_TO_TICKS(WHEEL_LEG_CONTROL_PERIOD_MS);
         WheelLeg_Update();
         TickType_t now = xTaskGetTickCount();
         /* 栈扫描只用于诊断：首拍保留可见值，随后每秒更新一次。 */
@@ -105,17 +108,41 @@ static void WheelLeg_Task(void *argument)
             last_stack_sample = now;
             stack_sampled = 1U;
         }
-        now = xTaskGetTickCount();
-        if ((TickType_t)(now - last) > pdMS_TO_TICKS(WHEEL_LEG_CONTROL_PERIOD_MS)) last = now;
         runtime_timing_finish(started);
-#if WHEEL_LEG_CONTROL_PERIOD_MS == 3U || WHEEL_LEG_CONTROL_PERIOD_MS == 5U
-#if WHEEL_LEG_CONTROL_PERIOD_MS == 3U
-        /* 0/2/3 ms in each 6 ms pair, including both control snapshots. */
-        const TickType_t last_offset = 1U + extra_observation;
+        now = xTaskGetTickCount();
+        if ((TickType_t)(now - last) > period) {
+#if WHEEL_LEG_CONTROL_PERIOD_MS == 2U && !MOTOR_FOC_GROUP_BENCH
+            /* Re-anchor and run the missed control slot now. An extra idle
+             * period here would age the previous current target on CAN. */
+            ++g_wheel_leg_runtime.skipped_observation_slots;
+            last = now;
+            continue;
 #else
+            last = now;
+#endif
+        }
+#if WHEEL_LEG_CONTROL_PERIOD_MS == 2U && !MOTOR_FOC_GROUP_BENCH
+        /* The midpoint adds an observation only. Leave it out if control
+         * already ran into that tick, or if the scheduler wakes us late. */
+        const TickType_t midpoint = pdMS_TO_TICKS(1U);
+        if (defer_midpoint) {
+            defer_midpoint=0U;
+            ++g_wheel_leg_runtime.skipped_observation_slots;
+        } else if ((TickType_t)(now-last)<midpoint) {
+            TickType_t slot=last;
+            vTaskDelayUntil(&slot,midpoint);
+            if (xTaskGetTickCount()==last+midpoint) WheelLeg_ObserveBetweenControls();
+            else ++g_wheel_leg_runtime.skipped_observation_slots;
+        } else ++g_wheel_leg_runtime.skipped_observation_slots;
+
+        now=xTaskGetTickCount();
+        if ((TickType_t)(now-last)>period) {
+            last=now-period;
+            defer_midpoint=1U;
+        }
+#elif WHEEL_LEG_CONTROL_PERIOD_MS == 5U
         /* 0/2/3/5/7 ms in each 10 ms pair for the legacy control cadence. */
         const TickType_t last_offset = 2U + extra_observation;
-#endif
         extra_observation = !extra_observation;
         for (TickType_t offset = 2U; offset <= last_offset; ++offset) {
             TickType_t slot = last;
@@ -128,10 +155,9 @@ static void WheelLeg_Task(void *argument)
         /* If an observation overruns the control boundary, run the pending
          * control once and start its next period there instead of catching up. */
         now = xTaskGetTickCount();
-        const TickType_t period = pdMS_TO_TICKS(WHEEL_LEG_CONTROL_PERIOD_MS);
         if ((TickType_t)(now - last) > period) last = now - period;
 #endif
-        vTaskDelayUntil(&last, pdMS_TO_TICKS(WHEEL_LEG_CONTROL_PERIOD_MS));
+        vTaskDelayUntil(&last, period);
     }
 }
 

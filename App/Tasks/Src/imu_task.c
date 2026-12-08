@@ -184,7 +184,9 @@ static void IMU_Task(void *argument)
                 if (pwm < 0) pwm = 0;
                 if (pwm > 2000) pwm = 2000;
             }
-            __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_4, (uint32_t)pwm);
+            /* The temperature controller uses a 10000-count duty scale. */
+            __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_4,
+                                  (uint32_t)pwm * (htim3.Init.Period + 1U) / BSP_HEATER_PWM_SCALE);
         }
         sample.attitude_deg[0] = roll;
         sample.attitude_deg[1] = pitch;

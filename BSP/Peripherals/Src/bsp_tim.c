@@ -14,8 +14,8 @@ void MX_TIM12_Init(void)
 {
   TIM_OC_InitTypeDef config = {0};
   htim12.Instance = TIM12;
-  /* 64 MHz /64 = 1 MHz counter; ARR is changed for each note. */
-  htim12.Init.Prescaler = 64U - 1U;
+  /* With APB1 DIV2, the timer kernel runs at HCLK in either TIMPRE mode. */
+  htim12.Init.Prescaler = HAL_RCC_GetHCLKFreq() / BSP_BUZZER_COUNTER_HZ - 1U;
   htim12.Init.CounterMode = TIM_COUNTERMODE_UP;
   htim12.Init.Period = 1000U - 1U;
   htim12.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
@@ -34,9 +34,10 @@ void MX_TIM3_Init(void)
   TIM_OC_InitTypeDef sConfigOC = {0};
 
   htim3.Instance = TIM3;
-  htim3.Init.Prescaler = 24 - 1;
+  /* 100 MHz / 25 / 15000 keeps the heater PWM at 266.67 Hz. */
+  htim3.Init.Prescaler = 25U - 1U;
   htim3.Init.CounterMode = TIM_COUNTERMODE_UP;
-  htim3.Init.Period = 10000 - 1;
+  htim3.Init.Period = 15000U - 1U;
   htim3.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
   htim3.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_ENABLE;
   if (HAL_TIM_PWM_Init(&htim3) != HAL_OK)

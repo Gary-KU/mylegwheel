@@ -16,9 +16,8 @@ typedef struct {
     float stop_dwell_s;
     float tracking_window_m;
     float resume_acceleration_m_s2; /* Zero uses the normal acceleration. */
-    unsigned neutral_capture; /* Accepted straight-neutral intent this frame. */
-    unsigned neutral_settled; /* Both wheels and body attitude settled. */
-    float neutral_position_relief_m;
+    unsigned neutral_capture; /* Enable measured position capture for a forward-neutral stop. */
+    unsigned neutral_settled; /* Both wheels, body attitude and yaw command settled. */
     float neutral_stop_dwell_s;
 } BalanceMotionReferenceConfig;
 
@@ -89,8 +88,6 @@ static inline int BalanceMotionReference_ValidConfig(
         isfinite(c->tracking_window_m) && c->tracking_window_m > 0 &&
         c->tracking_window_m <= 5.0f &&
         c->neutral_capture <= 1U && c->neutral_settled <= 1U &&
-        isfinite(c->neutral_position_relief_m) && c->neutral_position_relief_m >= 0 &&
-        c->neutral_position_relief_m <= c->tracking_window_m &&
         isfinite(c->neutral_stop_dwell_s) &&
         (c->neutral_stop_dwell_s == 0 ||
          (c->neutral_stop_dwell_s >= c->stop_dwell_s && c->neutral_stop_dwell_s <= 5.0f));
@@ -178,7 +175,6 @@ static inline int BalanceMotionReference_Update(
         s->phase = BALANCE_MOTION_BRAKING;
         s->quiet_s = 0;
         s->resuming = 0;
-        s->neutral_capture_pending = !intent && c->neutral_capture;
     } else if (s->phase == BALANCE_MOTION_PARKED && intent) {
         s->quiet_s = 0;
         /* Join a roll in the requested direction within the driving envelope.
@@ -191,6 +187,14 @@ static inline int BalanceMotionReference_Update(
             s->drive_sign = intent;
             s->goal_m = position_m;
         }
+    }
+
+    if (s->phase == BALANCE_MOTION_BRAKING && !intent && c->neutral_capture &&
+        !s->neutral_capture_pending) {
+        /* The stick can return to neutral after braking for a reversal has
+         * already started. Its earlier reversal dwell cannot qualify a park. */
+        s->neutral_capture_pending = 1U;
+        s->quiet_s = 0;
     }
 
     if (s->phase == BALANCE_MOTION_BRAKING && s->drive_sign != 0) {
@@ -255,12 +259,8 @@ static inline int BalanceMotionReference_Update(
         }
     }
 
-    float position_target_m = s->goal_m;
-    if (s->neutral_capture_pending && s->velocity_m_s == 0)
-        position_target_m += BalanceMotionReference_Clamp(
-            position_m - s->goal_m, c->neutral_position_relief_m);
     s->position_reference_m += BalanceMotionReference_Clamp(
-        position_target_m - s->position_reference_m, c->max_speed_m_s * dt_s);
+        s->goal_m - s->position_reference_m, c->max_speed_m_s * dt_s);
     s->previous_position_m = position_m;
     if (!isfinite(s->velocity_m_s) || !isfinite(s->goal_m) || !isfinite(s->position_reference_m))
         return BalanceMotionReference_Fail(s, out);

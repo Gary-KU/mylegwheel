@@ -7,9 +7,12 @@
 extern "C" {
 #endif
 
-/* Compile-time mute for both the power-on melody and warning beeps. */
-#ifndef BOARD_FEEDBACK_BUZZER_ENABLED
-#define BOARD_FEEDBACK_BUZZER_ENABLED 0U
+/* Build profiles can enable either sound independently. */
+#ifndef BOARD_FEEDBACK_STARTUP_SOUND
+#define BOARD_FEEDBACK_STARTUP_SOUND 0U
+#endif
+#ifndef BOARD_FEEDBACK_STATUS_SOUND
+#define BOARD_FEEDBACK_STATUS_SOUND 0U
 #endif
 
 /* PA7: one WS2812B, SPI1/DMA1 Stream0. PB15: passive buzzer, TIM12 CH2. */

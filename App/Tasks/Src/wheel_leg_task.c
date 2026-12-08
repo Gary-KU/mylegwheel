@@ -50,6 +50,8 @@ static volatile uint32_t can_transport_fault_pending;
 
 void wl_robot_control_stop(uint32_t status)
 {
+    if ((g_robot_control.enable || wl_robot_control_active) && !g_robot_control.stop_source)
+        g_robot_control.stop_source=ROBOT_STOP_OTHER;
     wl_motion_clear(ROBOT_MOTION_OFF);
     wl_remote_leg_neutral_ms=0;
     wl_remote_leg_target_m=0;
@@ -117,7 +119,12 @@ static void robot_remote_update(void)
     uint32_t valid=SBUS_GetState(&remote);
     uint32_t raw=remote.frame.channel[ROBOT_REMOTE_CHANNEL_INDEX];
     g_robot_control.remote_ch5_raw=raw;
+    g_robot_control.sbus_reject_mask=remote.reject_mask;
+    g_robot_control.sbus_frame_count=remote.frame_count;
+    g_robot_control.sbus_age_ms=remote.frame_count ? HAL_GetTick()-remote.received_ms : UINT32_MAX;
     if (!valid || raw>2047U) {
+        if (g_robot_control.enable || wl_robot_control_active)
+            g_robot_control.stop_source=ROBOT_STOP_SBUS;
         wl_robot_control_stop(0U);
         g_wheel_test.enable=g_wheel_test.zero_request=0U;
         g_robot_control.remote_status=1U;
@@ -135,6 +142,8 @@ static void robot_remote_update(void)
         /* 只有落入上挡容差才允许开启；中/下挡确认关闭并准备再次解锁。
          * 挡位间过渡值也停机，但保留此前已见过关闭挡的记录。 */
         uint32_t off_ready=remote_off_seen || off_detent;
+        if (g_robot_control.enable || wl_robot_control_active)
+            g_robot_control.stop_source=ROBOT_STOP_CH5;
         wl_robot_control_stop(0U);
         g_wheel_test.enable=g_wheel_test.zero_request=0U;
         remote_off_seen=off_ready;
@@ -357,6 +366,7 @@ static void robot_control_finish(uint32_t requested, const WheelLegDebug *state)
         g_robot_control.status=1U;
     } else {
         uint32_t status=g_dual_hold.status;
+        g_robot_control.stop_source=status==4U ? ROBOT_STOP_CAN_TX : ROBOT_STOP_CONTROL_FAULT;
         wl_robot_control_record_fault(state,status);
         wl_robot_control_stop(status>=2U && status<=5U ? status : 2U);
     }
@@ -444,7 +454,10 @@ static void balance_trace_capture(const WheelLegDebug *state)
 
 void WheelLeg_Update(void)
 {
+    g_robot_control.stop_source=ROBOT_STOP_NONE;
     if(can_transport_fault_pending) {
+        if (g_robot_control.enable || wl_robot_control_active)
+            g_robot_control.stop_source=ROBOT_STOP_CAN_TRANSPORT;
         wl_robot_control_stop(4U);
         g_wheel_test.enable=g_wheel_test.zero_request=0U;
         can_transport_fault_pending=0U;

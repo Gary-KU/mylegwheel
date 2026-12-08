@@ -7,7 +7,7 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-TASK = ROOT / "App/Tasks/Src/wheel_leg_task.c","App/Tasks/Src/wheel_leg_actuator.c","App/Tasks/Src/wheel_leg_balance.c","App/Tasks/Src/wheel_leg_dual_hold.c","App/Tasks/Src/wheel_leg_bench.c"
+TASK = ROOT / "App/Tasks/Src/wheel_leg_balance.c"
 BASE = ROOT / "tests/verify_wheel_leg_control.py"
 FIXTURE = r"""
 static const float upright = 1.5707963267948966f;
@@ -32,7 +32,7 @@ static WheelLegDebug snapshot(float left, float right)
 
 static void configure_braking(void)
 {
-    robot_control_active = 1;
+    wl_robot_control_active = 1;
     g_robot_control.startup_phase = ROBOT_STARTUP_BALANCE;
     g_balance_motion_reference.enable = 1;
     balance_motion_reference.phase = BALANCE_MOTION_BRAKING;
@@ -99,6 +99,15 @@ static void check_braking_gates(void)
     near(native_braking_adjustment(&state, x, reference, .1f), 0);
     balance_motion_reference.phase = BALANCE_MOTION_PARKED;
     near(native_braking_adjustment(&state, x, reference, .1f), 0);
+    neutral_post_brake_ms=BALANCE_NEUTRAL_POST_BRAKE_MS;
+    near(native_braking_adjustment(&state, x, reference, .1f), -.008f);
+    near(native_braking_adjustment(&state, x, reference, -.1f), 0);
+    neutral_post_brake_ms=BALANCE_NEUTRAL_POST_BRAKE_FADE_MS/2;
+    near(native_braking_adjustment(&state, x, reference, .1f), -.004f);
+    g_robot_motion.command.requested_forward_m_s=.1f;
+    near(native_braking_adjustment(&state, x, reference, .1f), 0);
+    g_robot_motion.command.requested_forward_m_s=0;
+    neutral_post_brake_ms=0U;
     balance_motion_reference.phase = BALANCE_MOTION_BRAKING;
     g_robot_motion.command.status = ROBOT_MOTION_REMOTE_INVALID;
     near(native_braking_adjustment(&state, x, reference, .1f), 0);
@@ -113,7 +122,7 @@ static void check_braking_gates(void)
 static void verify_native_output(void)
 {
     configure_braking();
-    balance_reference_clear();
+    wl_balance_reference_clear();
     g_robot_control.startup_enable = 0;
     g_balance.enable = 1;
     g_balance.pitch_trim_deg = 0;
@@ -124,12 +133,12 @@ static void verify_native_output(void)
 
     WheelLegDebug state = snapshot(.2f, .2f);
     for (unsigned i = 0; i < 500; ++i)
-        balance_update(&state, 1);
+        wl_balance_update(&state, 1);
     assert(g_balance.status == 1);
     assert(g_balance_motion_reference.phase == BALANCE_MOTION_PARKED);
     assert(!g_balance.motion_damping_active);
     balance_motion_reference.phase = BALANCE_MOTION_BRAKING;
-    balance_update(&state, 1);
+    wl_balance_update(&state, 1);
     assert(g_balance_motion_reference.phase == BALANCE_MOTION_BRAKING);
     assert(g_balance.motion_damping_active);
     const float adjustment = g_balance.motion_damping_torque_nm;
@@ -139,19 +148,73 @@ static void verify_native_output(void)
     assert(adjustment < 0 && base_torque > 0);
     near(g_balance.torque_nm[0], base_torque + adjustment);
 
+    /* Follow an actual neutral capture through the lock and into the guard. */
+    balance_motion_reference.neutral_capture_pending=1U;
+    wl_balance_update(&state,1);
+    assert(neutral_post_brake_ms==BALANCE_NEUTRAL_POST_BRAKE_MS);
+    state=snapshot(0.0f,0.0f);
+    state.imu_valid=1U;
+    for(unsigned i=0;i<80U;++i) wl_balance_update(&state,1);
+    assert(g_balance_motion_reference.phase==BALANCE_MOTION_PARKED);
+    assert(neutral_post_brake_ms>0 && neutral_post_brake_ms<BALANCE_NEUTRAL_POST_BRAKE_MS);
+    g_robot_motion.command.requested_forward_m_s=.1f;
+    wl_balance_update(&state,1);
+    assert(neutral_post_brake_ms==0U);
+
     state.state_valid[1] = 0;
-    balance_update(&state, 1);
+    wl_balance_update(&state, 1);
     assert(g_balance.status != 1);
     assert(!g_balance.motion_damping_active && g_balance.motion_damping_torque_nm == 0);
 }
 
+#if BALANCE_WHEEL_DOB_ENABLE
+static void check_independent_dob(void)
+{
+    configure_braking();
+    wl_balance_reference_clear();
+    g_balance.enable=1;
+    g_robot_control.startup_enable=1;
+    WheelLegDebug state=snapshot(0,0);
+    int16_t voltage[8]={0};
+
+    g_wheel_output.applied_per_side_nm[0]=0.04f;
+    g_wheel_output.applied_per_side_nm[1]=-0.02f;
+    wl_balance_update(&state,1);
+    assert(g_balance.status==1);
+    const float alpha=-expm1f(-BALANCE_WHEEL_DOB_BW_RAD_S*0.003f);
+    near(g_balance_wheel_dob_side_nm[0],BALANCE_WHEEL_DOB_GAIN*alpha*0.04f);
+    near(g_balance_wheel_dob_side_nm[1],BALANCE_WHEEL_DOB_GAIN*alpha*-0.02f);
+    const float left=g_balance_wheel_dob_side_nm[0];
+    const float right=g_balance_wheel_dob_side_nm[1];
+    assert(wl_wheel_output_pair(&state,WHEEL_TORQUE_LIMIT_NM,0,
+                                WHEEL_VOLTAGE_LIMIT_MV,0,voltage));
+    near(g_wheel_output.applied_per_side_nm[0],WHEEL_TORQUE_LIMIT_NM);
+    near(g_wheel_output.requested_per_side_nm[0],WHEEL_TORQUE_LIMIT_NM+left);
+    near(g_wheel_output.applied_per_side_nm[1],WHEEL_TORQUE_LIMIT_NM+right);
+    assert(g_wheel_output.torque_saturated && g_wheel_output.saturated);
+
+    state.wheel_valid[1]=0;
+    wl_balance_update(&state,1);
+    assert(g_balance_wheel_dob_side_nm[0]>0.0f);
+    near(g_balance_wheel_dob_side_nm[1],0.0f);
+    wl_balance_update(&state,0);
+    near(g_balance_wheel_dob_side_nm[0],0.0f);
+    near(g_balance_wheel_dob_side_nm[1],0.0f);
+}
+#endif
+
 int main(void)
 {
+#if BALANCE_WHEEL_DOB_ENABLE
+    check_independent_dob();
+    puts("PASS: independent wheel DOB, per-side saturation and reset");
+#else
     check_braking_bounds(1);
     check_braking_bounds(-1);
     check_braking_gates();
     verify_native_output();
     puts("PASS: native braking attenuation, mirrored bounds and gates, applied torque and telemetry");
+#endif
 }
 """
 
@@ -182,6 +245,10 @@ def main():
         )
         sources = (
             "App/Protocol/Src/robot_motion_command.c",
+            "App/Tasks/Src/wheel_leg_task.c",
+            "App/Tasks/Src/wheel_leg_actuator.c",
+            "App/Tasks/Src/wheel_leg_dual_hold.c",
+            "App/Tasks/Src/wheel_leg_bench.c",
             "App/Tasks/Src/wheel_leg_observer.c",
             "App/Services/Src/motor_command.c",
             "Control/WheelLeg/Src/lqr_k.c",
@@ -189,15 +256,16 @@ def main():
             "tests/support/wheel_leg/Src/wheel_leg_control.c",
             "tests/support/wheel_leg/Src/leg_trajectory.c",
         )
-        exe = work / "test.exe"
-        subprocess.run([
-            "gcc", "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
-            "-DROBOT_NATIVE_LQR=1", "-DROBOT_LEGS_ONLY_CALIBRATION=0",
-            "-DMOTOR_COMMAND_TX_ENABLED=1", "-DBALANCE_NATIVE_COM_OFFSET_M=0.0f",
-            "-I", str(work), *[f"-I{ROOT / directory}" for directory in includes],
-            str(case), *[str(ROOT / source) for source in sources], "-lm", "-o", str(exe),
-        ], check=True)
-        subprocess.run([str(exe)], check=True)
+        for flags in ([], ["-DBALANCE_WHEEL_DOB_ENABLE=1", "-DWHEEL_REQUEST_TORQUE_LIMIT_ENABLED=1"]):
+            exe = work / ("dob.exe" if flags else "braking.exe")
+            subprocess.run([
+                "gcc", "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+                "-DROBOT_NATIVE_LQR=1", "-DROBOT_LEGS_ONLY_CALIBRATION=0",
+                "-DMOTOR_COMMAND_TX_ENABLED=1", "-DBALANCE_NATIVE_COM_OFFSET_M=0.0f", *flags,
+                "-I", str(work), *[f"-I{ROOT / directory}" for directory in includes],
+                str(case), *[str(ROOT / source) for source in sources], "-lm", "-o", str(exe),
+            ], check=True)
+            subprocess.run([str(exe)], check=True)
 
 
 if __name__ == "__main__":

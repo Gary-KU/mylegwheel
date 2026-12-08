@@ -10,6 +10,7 @@ import json
 root = Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(root/'scripts'))
 from read_lqr_startup_record import header_decode, rows_decode, export, configuration_decode, record_crc
+from read_lqr_parking_trace import COLUMNS
 bounded_reference_builds = (2026112101, 2026112102, 2026112103, 2026112104, 2026112105, 2026112106, 2026112107, 2026112108, 2026112109, 2026112110, 2026112111, 2026112112, 2026112113)
 simple_parking_builds = (2026111602, 2026111603, *bounded_reference_builds)
 mock = r'''
@@ -55,6 +56,8 @@ volatile WheelTestDebug g_wheel_test;
 volatile RobotMotionDebug g_robot_motion;
 volatile uint16_t g_robot_raw_ch4=1683;
 volatile MotorFocDebug g_motor_foc;
+volatile MotorFocFailureDebug g_motor_foc_failure;
+volatile float g_id3_parking_stiction_nm;
 static unsigned transport_stopped=1,refresh_nodes=1;
 uint32_t MotorFoc_TransportMotionStopped(void) {return transport_stopped;}
 const JointCalibration g_joint_calibration[4]={
@@ -105,6 +108,117 @@ int main(int argc,char **argv) {
         sizeof(LqrRecordConfiguration)==384 && sizeof(LqrRecordData)<=LQR_RECORD_FLASH_BYTES);
  assert(VirtualAlloc((void*)LQR_RECORD_FLASH_ADDRESS,LQR_RECORD_FLASH_BYTES,MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE)==(void*)LQR_RECORD_FLASH_ADDRESS);
  memset((void*)LQR_RECORD_FLASH_ADDRESS,255,LQR_RECORD_FLASH_BYTES);
+#if LQR_PARKING_TRACE_ENABLED
+ if(argc>1 && strcmp(argv[1],"parking")==0) {
+  LqrStartupRecord_Init();
+  refresh_nodes=0;
+  WheelLegDebug sample={.imu_valid=1U,.body_pitch_rad=.13f,.imu_sample_rtos_tick=1234U};
+  now=UINT32_MAX-240U;
+  LqrStartupRecord_Capture(&sample);
+  assert(g_lqr_parking_trace.state==LQR_PARKING_WAITING);
+  g_robot_control.enable=1U;
+  g_robot_control.startup_phase=ROBOT_STARTUP_RAMP;
+  g_robot_motion.command.status=ROBOT_MOTION_NOT_READY;
+  g_robot_motion.input_neutral=1U;
+  for(unsigned i=0;i<80U;++i) {
+   now+=3U;
+   LqrStartupRecord_Capture(&sample);
+  }
+  assert(g_lqr_parking_trace.pre_count==64U && g_lqr_parking_trace.pre_next==16U);
+  g_robot_control.startup_phase=ROBOT_STARTUP_BALANCE;
+  g_robot_motion.input_neutral=0U;
+  now+=3U;
+  LqrStartupRecord_Capture(&sample);
+  assert(g_lqr_parking_trace.state==LQR_PARKING_PRE);
+  g_robot_motion.input_neutral=1U;
+  now+=3U;
+  g_motor_foc.node[2]=(MotorFocNode){.fast_seen=1U,.fast_valid=1U,.fast_ms=now-1U,
+      .fast_count=13U,.fast_angle_rad=6.25f,.fast_speed_rad_s=-.02f,
+      .requested_iq_a=.2f,.applied_iq_a=.17f,.fast_iq_a=.15f};
+  g_motor_foc.node[6]=g_motor_foc.node[2];
+  g_motor_foc.node[6].fast_ms=now-11U;
+  const uint32_t release=now;
+  LqrStartupRecord_Capture(&sample);
+  assert(g_lqr_parking_trace.trigger_tick_ms==release && g_lqr_parking_trace.post_count==1U);
+  const volatile LqrParkingTraceRow *first=&g_lqr_parking_trace.rows[64];
+  assert(first->tick_ms==release && first->imu_sample_rtos_tick==1234U);
+  assert(first->flags==47U && first->wheel[0].fast_rx_tick_ms==release-1U);
+  assert(first->wheel[0].angle_rad==6.25f && first->wheel[0].actual_iq_a==.15f);
+  assert(isnan(first->wheel[1].angle_rad) && isnan(first->wheel[1].actual_iq_a));
+  for(unsigned i=1;i<=2500U;++i) {
+   now=release+2U*i;
+   LqrStartupRecord_Capture(&sample);
+  }
+  assert(g_lqr_parking_trace.state==LQR_PARKING_FROZEN);
+  assert(g_lqr_parking_trace.post_count<LQR_PARKING_TRACE_ROWS-LQR_PARKING_TRACE_PRE_ROWS);
+  assert(g_lqr_parking_trace.rows[63U+g_lqr_parking_trace.post_count].tick_ms==release+5000U);
+  assert(g_lqr_parking_trace.rows[65].tick_ms==release+2U);
+  assert(g_lqr_parking_trace.rows[364].tick_ms==release+610U);
+  g_robot_motion.neutral_ready=1U;
+  g_robot_motion.startup_quiet_ms=200U;
+  LqrStartupRecord_Capture(&sample);
+  assert(g_lqr_parking_trace.state==LQR_PARKING_FROZEN);
+  FILE *f=fopen("parking.bin","wb");assert(f);
+  assert(fwrite((const void*)&g_lqr_parking_trace,sizeof(g_lqr_parking_trace),1,f)==1);
+  fclose(f);
+  g_robot_control.enable=0U;
+  LqrStartupRecord_Capture(&sample);
+  g_robot_control.enable=1U;
+  g_robot_control.startup_phase=ROBOT_STARTUP_PREPARE;
+  LqrStartupRecord_Capture(&sample);
+  assert(g_lqr_parking_trace.state==LQR_PARKING_PRE && g_lqr_parking_trace.generation==2U);
+  g_robot_control.startup_phase=ROBOT_STARTUP_BALANCE;
+  now+=3U;
+  LqrStartupRecord_Capture(&sample);
+  g_robot_control.enable=0U;
+  now+=3U;
+  LqrStartupRecord_Capture(&sample);
+  assert(g_lqr_parking_trace.state==LQR_PARKING_FROZEN && g_lqr_parking_trace.post_count==2U);
+  assert(!(g_lqr_parking_trace.rows[65].flags&LQR_PARKING_ACTIVE));
+  puts("PASS: parking trace pre-ring, FAST coherence, dense/slow cadence, stop and rearm");
+  return 0;
+ }
+#endif
+ if(argc>1 && strcmp(argv[1],"startup-io")==0) {
+  assert(LQR_RECORD_PERIOD_MS==2U && LQR_RECORD_BUILD_ID==LQR_RECORD_STARTUP_IO_BUILD_ID);
+  LqrStartupRecord_Init();on();
+  WheelLegDebug sample={0};sample.period_ms=2;sample.tick_ms=100;
+  LqrStartupRecord_Begin(&sample);
+  for(unsigned i=0;i<20;++i) {
+   now=sample.tick_ms=100+2*i;
+   LqrStartupRecord_Capture(&sample);
+  }
+  off();g_robot_control.stop_source=ROBOT_STOP_SBUS;
+  g_robot_control.sbus_reject_mask=4;g_robot_control.sbus_frame_count=12;
+  g_robot_control.remote_ch5_raw=306;g_robot_control.sbus_age_ms=6;
+  now=sample.tick_ms=140;LqrStartupRecord_Capture(&sample);
+  assert(g_lqr_record.count==21 && g_lqr_record.trigger_index==20);
+  assert(g_lqr_record_data.rows[19].tick_ms==138);
+  const volatile LqrRecordRow *row=&g_lqr_record_data.rows[20];
+  assert(row->stop_source==ROBOT_STOP_SBUS && row->sbus_reject_mask==4 &&
+         row->sbus_ch5_raw==306 && row->sbus_frame_count==12 && row->sbus_age_ms==6 && !row->can_stop);
+  g_robot_control.stop_source=ROBOT_STOP_NONE;
+  now=sample.tick_ms=2140;LqrStartupRecord_Capture(&sample);
+  LqrStartupRecord_Poll();now+=100;LqrStartupRecord_Poll();
+  assert(g_lqr_record.state==LQR_RECORD_SAVED && erases==1);
+  on();now=sample.tick_ms=2300;LqrStartupRecord_Begin(&sample);
+  assert(g_lqr_record.state==LQR_RECORD_SAVED); /* A Watch enable cannot recycle the record. */
+  g_robot_control.remote_enable=g_robot_control.remote_link_ok=g_robot_control.remote_switch_on=1;
+  g_robot_control.remote_status=4;LqrStartupRecord_Begin(&sample);LqrStartupRecord_Capture(&sample);
+  assert(g_lqr_record.state==LQR_RECORD_RUNNING && g_lqr_record.count==1);
+  assert(erases==1); /* Prior committed Flash survives the new launch. */
+  now=sample.tick_ms=2302;
+  g_motor_foc_failure=(MotorFocFailureDebug){.valid=1,.reason=MOTOR_FOC_FAILURE_TX_ENQUEUE,.node_id=7,.tick_ms=now};
+  off();g_robot_control.stop_source=ROBOT_STOP_CAN_TX;
+  LqrStartupRecord_Capture(&sample);
+  assert(g_lqr_record.count==2 && g_lqr_record.trigger_index==1);
+  assert(g_lqr_record_data.rows[1].can_stop==((7U<<16)|MOTOR_FOC_FAILURE_TX_ENQUEUE));
+  FILE *record=fopen("startup_io.bin","wb");assert(record);
+  assert(fwrite((const void *)g_lqr_record_data.rows,sizeof(LqrRecordRow),2,record)==2);
+  fclose(record);
+  puts("PASS: vehicle startup 2ms header, separate SBUS/CAN stop records and safe repeat capture");
+  return 0;
+ }
  if(argc>1 && strcmp(argv[1],"cadence")==0) {
   assert(LQR_RECORD_PERIOD_MS==40U);
   LqrStartupRecord_Init();on();
@@ -384,6 +498,28 @@ with tempfile.TemporaryDirectory(prefix='lqr_record_') as directory:
     production_command[-1]=str(production)
     subprocess.run(production_command,check=True)
     subprocess.run([str(production),'cadence'],check=True,cwd=tmp)
+    startup=tmp/'startup.exe'
+    subprocess.run([*production_command[:-2],'-DMOTOR_FOC_GROUP_CURRENT=1',
+                    '-DMOTOR_FOC_GROUP_BENCH=0','-o',str(startup)],check=True)
+    subprocess.run([str(startup),'parking'],check=True,cwd=tmp)
+    subprocess.run([sys.executable,str(root/'scripts/read_lqr_parking_trace.py'),
+                    '--bin',str(tmp/'parking.bin'),'--csv',str(tmp/'parking.csv')],check=True,cwd=tmp)
+    with (tmp/'parking.csv').open(newline='') as fixture:
+        import csv
+        rows=list(csv.DictReader(fixture))
+    assert list(rows[0])==COLUMNS
+    assert int(rows[0]['t_from_trigger_ms'])==-192 and int(rows[-1]['t_from_trigger_ms'])==5000
+    release=rows[64]
+    assert release['t_from_trigger_ms']=='0' and release['stick_neutral']=='1'
+    assert release['trigger']=='neutral_balance' and release['in_balance']=='1'
+    assert release['drive_ready']=='0' and release['drive_released']=='0'
+    assert release['ID3_FAST_count']=='13' and release['ID3_FAST_valid']=='1'
+    assert abs(float(release['ID3_applied_Iq_A'])-.17)<1e-6
+    assert release['ID7_FAST_valid']=='0' and release['ID7_actual_Iq_A']=='nan'
+    subprocess.run([str(startup),'startup-io'],check=True,cwd=tmp)
+    startup_rows=rows_decode((tmp/'startup_io.bin').read_bytes(),2,2300,6,build_id=2026120801)
+    assert startup_rows[1]['stop_source']=='CAN TX'
+    assert startup_rows[1]['can_failure_reason']==14 and startup_rows[1]['can_failure_node']==7
     subprocess.run([str(production),'restart'],check=True,cwd=tmp)
     subprocess.run([str(exe),'restart'],check=True,cwd=tmp)
     subprocess.run([str(exe)],check=True,cwd=tmp)

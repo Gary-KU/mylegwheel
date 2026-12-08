@@ -29,6 +29,10 @@ PARAMETERS_V3 = ('leg_target_m','leg_position_kp','leg_speed_kp','leg_speed_ki',
     'load_rate_n_s','angle_reference_mode','support_only','load_enable','body_pitch_stop_rad',
     'body_pitch_direction','wheel_radius_m','startup_ramp_s')
 MAGIC, COMMIT, FLASH = 0x3152514c, 0xc0dec0de, 0x080c0000
+STARTUP_IO_BUILD = 2026120801
+STOP_SOURCES = ('none', 'SBUS', 'CH5', 'CAN TX', 'CAN transport', 'control fault', 'other stop')
+STARTUP_IO_COLUMNS = ('stop_source', 'sbus_ch5_raw', 'sbus_reject_mask', 'sbus_frame_count',
+                      'sbus_age_ms', 'can_failure_reason', 'can_failure_node')
 REASONS = {1: 'controller stop (CH5/manual or isolated test timeout)', 2: 'large pitch trigger', 3: 'control fault', 4: 'buffer full'}
 DIAGNOSTIC_BUILDS = {2026100712: 'left', 2026100713: 'right', 2026100714: 'left', 2026100715: 'right', 2026100716: 'left', 2026100717: 'right', 2026100718: 'left', 2026100719: 'right'}
 NEUTRAL_BRAKE_RESUME_BUILDS = (2026112103, 2026112104, 2026112105, 2026112106, 2026112107, 2026112108, 2026112109, 2026112110, 2026112111, 2026112112, 2026112113)
@@ -126,7 +130,7 @@ def record_crc(raw_header, raw_rows, raw_configuration=b''):
     return zlib.crc32(raw_rows,zlib.crc32(raw_configuration,zlib.crc32(raw_header[:120])))&0xffffffff
 
 
-def rows_decode(raw, count, start_tick, version=2, configuration=None):
+def rows_decode(raw, count, start_tick, version=2, configuration=None, build_id=None):
     records = []
     layout = {3:ROW_V3,4:ROW_V4,5:ROW_V5,6:ROW_V6}.get(version,ROW)
     for index in range(count):
@@ -192,6 +196,12 @@ def rows_decode(raw, count, start_tick, version=2, configuration=None):
         if version>=6:
             record.update(raw_ch4=v[142] if v[142]<=2047 else None,
                           leg_target_applied_m=v[143])
+            if build_id==STARTUP_IO_BUILD:
+                stop, ch5, reject, frames, age, can_stop = v[144:150]
+                record.update(stop_source=STOP_SOURCES[stop] if stop<len(STOP_SOURCES) else 'unknown',
+                              sbus_ch5_raw=ch5, sbus_reject_mask=reject, sbus_frame_count=frames,
+                              sbus_age_ms=age if age!=0xffffffff else None,
+                              can_failure_reason=can_stop&0xffff, can_failure_node=can_stop>>16)
         records.append(record)
     return records
 
@@ -270,7 +280,8 @@ def active_run_summaries(records, trigger_index):
 def export(header, raw_rows, output, source, raw_configuration=b''):
     if header['version']>=3:
         header['configuration'].update(configuration_decode(raw_configuration))
-    records = rows_decode(raw_rows, header['count'], header['start_tick_ms'],header['version'],header['configuration'])
+    records = rows_decode(raw_rows, header['count'], header['start_tick_ms'], header['version'],
+                          header['configuration'], header['build_id'])
     if header['build_id'] in (2026110802,2026110803,2026110804,2026110805,2026110806,2026110807,2026110808,2026110809,2026110810,2026110811,2026110812,2026110813,2026110814,2026110815,2026110817,2026110818,2026110819,2026110820,2026110821,2026110822,2026110823,2026111201,2026111202,2026111203,2026111204,2026111205,2026111206,2026111207,2026111208,2026111211,2026111212,2026111213,2026111214,2026111215,2026111216,2026111217,2026111218,2026111219,2026111220,2026111221,2026111222,2026111423,2026111424,2026111525,2026111526,2026111527,2026111528,2026111529,2026111530,2026111531,2026111533,2026111601,*SIMPLE_PARKING_BUILDS):
         header['control_mode']='native LQR'
         header['native_lqr_semantics']='u=-K(x-reference), 1.47kg nominal DLQR; no row/derivative scaling, intermediate Tp clamp, adaptive lean or extra wheel damping; motor current caps remain'
@@ -731,6 +742,7 @@ def export(header, raw_rows, output, source, raw_configuration=b''):
         foc_details += ['left_support_requested_N','right_support_requested_N','left_support_limit_N','right_support_limit_N',
                         'left_support_saturated','right_support_saturated','feedback_detail','feedback_motor_id','feedback_ms']
         height_columns=['raw_ch4','leg_target_applied_mm'] if header['version']>=6 else []
+        startup_io_columns=STARTUP_IO_COLUMNS if header['build_id']==STARTUP_IO_BUILD else ()
         writer.writerow(('elapsed_ms','phase','active','left_torque_command_mNm','left_voltage_mv',
             'right_voltage_mv','body_pitch_deg','body_rate_deg_s','speed_mm_s','position_error_mm',
             'left_length_mm','right_length_mm','left_angle_deg','right_angle_deg','left_support_N',
@@ -738,7 +750,7 @@ def export(header, raw_rows, output, source, raw_configuration=b''):
             'raw_left_speed_rad_s','raw_right_speed_rad_s','wheel_voltage_saturated','position_locked',
             'validity','control_status','fault_reason','fault_count',
             'T_theta_mNm','T_dtheta_mNm','T_position_mNm','T_speed_mNm','T_pitch_mNm','T_body_rate_mNm',
-            'leg_Tp_saturated','joint_output_saturated','fault_reason_text','new_fault_event','sync_priority_limited',*details,*foc_details,*height_columns))
+            'leg_Tp_saturated','joint_output_saturated','fault_reason_text','new_fault_event','sync_priority_limited',*details,*foc_details,*height_columns,*startup_io_columns))
         for r in records:
             extra = ['']*len(details)
             if header['version']>=3:
@@ -780,7 +792,8 @@ def export(header, raw_rows, output, source, raw_configuration=b''):
                 int(r['position_locked']),r['validity'],r['control_status'],r['fault_reason'],r['fault_count'],
                 *[1000*v for v in r['wheel_components_nm']],
                 int(r['leg_Tp_saturated']),int(r['joint_output_saturated']),r['fault_reason_text'],
-                int(r['new_fault_event']),int(r['sync_priority_limited']),*extra,*foc_extra,*height_extra))
+                int(r['new_fault_event']),int(r['sync_priority_limited']),*extra,*foc_extra,*height_extra,
+                *(r[column] for column in startup_io_columns)))
     print(json.dumps(finite_json({k: v for k,v in report.items() if k != 'records'}), ensure_ascii=False, indent=2))
     print(f'JSON: {output}\nCSV: {csv_path}')
 

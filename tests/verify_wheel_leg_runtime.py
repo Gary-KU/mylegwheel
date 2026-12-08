@@ -116,52 +116,46 @@ static void run(unsigned count) {
     assert(g_wheel_leg.before==0x1234U && g_wheel_leg.after==0x5678U);
 }
 static void group_vehicle_schedule(void) {
-    reset();run(336U);
-    assert(observe_calls==168U && g_wheel_leg_runtime.skipped_observation_slots==0U);
-    for(unsigned i=0U;i<336U;++i) assert(update_times[i]==3U*i);
-    for(unsigned i=0U;i<168U;++i) assert(observe_times[i]==6U*i+2U);
-    /* 334 controls + 167 extra observations in 1002 ms = 500 Hz. */
-    assert(update_times[333]==999U && observe_times[166]==998U);
-    assert(update_times[334]==1002U && observe_times[167]==1004U);
-    assert(stack_calls==2U && scan_ticks[0]==0U && scan_ticks[1]==1002U);
+    reset();SystemCoreClock=200000000U;run(502U);
+    assert(observe_calls==502U && g_wheel_leg_runtime.skipped_observation_slots==0U);
+    for(unsigned i=0U;i<502U;++i) assert(observe_times[i]==2U*i+1U);
+    for(unsigned i=0U;i<502U;++i) assert(update_times[i]==2U*i);
+    assert(update_times[499]==998U && update_times[500]==1000U);
+    assert(stack_calls==2U && scan_ticks[0]==0U && scan_ticks[1]==1000U);
 
     reset();now=100U;work_ticks=4U;run(2U);
-    assert(update_times[0]==100U && update_times[1]==107U);
-    assert(observe_calls==1U && observe_times[0]==106U);
+    assert(update_times[0]==100U && update_times[1]==104U);
+    assert(observe_calls==0U && g_wheel_leg_runtime.skipped_observation_slots==2U);
 
-    reset();now=100U;work_ticks=3U;run(2U);
-    assert(update_times[1]==103U && observe_calls==0U);
-    assert(g_wheel_leg_runtime.skipped_observation_slots==1U);
-
-    reset();observe_ticks=1U;run(4U);
-    assert(update_times[0]==0U && update_times[1]==3U &&
-           update_times[2]==6U && update_times[3]==9U);
-    assert(observe_calls==2U && observe_times[0]==2U && observe_times[1]==8U);
-    assert(g_wheel_leg_runtime.skipped_observation_slots==0U);
+    reset();now=100U;work_ticks=2U;run(3U);
+    assert(update_times[1]==102U && update_times[2]==104U);
+    assert(observe_calls==0U);
 
     reset();observe_ticks=2U;run(4U);
-    assert(update_times[0]==0U && update_times[1]==4U &&
-           update_times[2]==7U && update_times[3]==11U);
-    assert(observe_calls==2U && observe_times[0]==2U && observe_times[1]==9U);
+    assert(update_times[0]==0U && update_times[1]==3U &&
+           update_times[2]==5U && update_times[3]==8U);
+    assert(observe_calls==2U && observe_times[0]==1U && observe_times[1]==6U);
+    assert(g_wheel_leg_runtime.skipped_observation_slots==2U);
+
+    reset();now=UINT32_MAX-2U;work_ticks=4U;run(3U);
+    assert(update_times[1]==1U && update_times[2]==5U);
 
     reset();now=UINT32_MAX-2U;run(4U);
-    assert(update_times[1]==0U && update_times[2]==3U && update_times[3]==6U);
-    assert(observe_times[0]==UINT32_MAX && observe_times[1]==5U);
+    assert(update_times[1]==UINT32_MAX && update_times[2]==1U && update_times[3]==3U);
 
 #if TEST_DWT
-    reset();run(2U);
-    assert(g_wheel_leg_runtime.samples==2U && g_wheel_leg_runtime.last_us==100U);
+    reset();SystemCoreClock=200000000U;run(2U);
+    assert(g_wheel_leg_runtime.samples==2U && g_wheel_leg_runtime.last_us==200U);
     runtime_counter_init();
-    runtime_record_cycles(1200000U,400000000U);
+    runtime_record_cycles(400000U,200000000U);
     assert(g_wheel_leg_runtime.budget_overruns==0U);
-    runtime_record_cycles(1200001U,400000000U);
+    runtime_record_cycles(400001U,200000000U);
     assert(g_wheel_leg_runtime.budget_overruns==1U);
 #endif
 }
 
 int main(void) {
-    const unsigned expected_control_period=TEST_GROUP_BENCH ? 2U :
-                                           (TEST_GROUP_VEHICLE ? 3U : 5U);
+    const unsigned expected_control_period=(TEST_GROUP_BENCH || TEST_GROUP_VEHICLE) ? 2U : 5U;
     assert(WHEEL_LEG_CONTROL_PERIOD_MS==expected_control_period);
     assert(WHEEL_LEG_STACK_SAMPLE_PERIOD_MS==1000U);
     WheelLeg_Task_Create();
@@ -179,7 +173,7 @@ int main(void) {
     }
     if (TEST_GROUP_VEHICLE) {
         group_vehicle_schedule();
-        puts("Group vehicle keeps 3ms control and averages 500Hz observation");
+        puts("Group vehicle controls at 500Hz, observes at 1kHz and defers the midpoint when late");
         return 0;
     }
 

@@ -148,7 +148,8 @@ target_compile_definitions(${PROJECT_NAME}.elf PRIVATE
 if(MYLEGWHEEL_PROFILE STREQUAL "foc-group")
     target_compile_definitions(${PROJECT_NAME}.elf PRIVATE
         MOTOR_FOC_GROUP_CURRENT=1
-        BOARD_FEEDBACK_BUZZER_ENABLED=1
+        BOARD_FEEDBACK_STARTUP_SOUND=0
+        BOARD_FEEDBACK_STATUS_SOUND=0
         BALANCE_WHEEL_DOB_ENABLE=1
     )
 elseif(MYLEGWHEEL_PROFILE STREQUAL "foc-group-bench")

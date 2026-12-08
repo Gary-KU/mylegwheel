@@ -67,7 +67,9 @@ def main():
         group_current = int(args.profile in ("foc-group", "foc-group-bench"))
         flags.append(f"-DMOTOR_FOC_GROUP_CURRENT={group_current}")
     if args.profile not in ("default", "foc-group"):
-        flags = [flag for flag in flags if flag.split("=", 1)[0] != "-DBOARD_FEEDBACK_BUZZER_ENABLED"]
+        vehicle_defines = {"-DBOARD_FEEDBACK_STARTUP_SOUND", "-DBOARD_FEEDBACK_STATUS_SOUND",
+                           "-DBALANCE_WHEEL_DOB_ENABLE"}
+        flags = [flag for flag in flags if flag.split("=", 1)[0] not in vehicle_defines]
     if args.profile == "foc-group-bench":
         flags.append("-DMOTOR_FOC_GROUP_BENCH=1")
     if args.profile == "legacy-voltage":

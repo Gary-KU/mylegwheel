@@ -41,16 +41,13 @@ static float native_startup_theta_reference;
 static uint32_t balance_startup_parking;
 static float balance_startup_rollback_s;
 #if BALANCE_WHEEL_DOB_ENABLE
-typedef struct {
-    float z_nm;
-    float d_hat_nm;
-    float prev_applied_nm;
-} WheelDobState;
-static WheelDobState wheel_dob[2];
+static float wheel_dob_z_nm[2];
 volatile float g_balance_wheel_dob_nm;
 volatile float g_balance_wheel_dob_side_nm[2];
 #endif
-static unsigned neutral_damping_quiet_ms;
+static unsigned neutral_damping_quiet_ms, neutral_post_brake_ms;
+static unsigned neutral_reached_stop_band;
+static float fast_neutral_brake_blend;
 #endif
 static float balance_parking_lean, balance_parking_speed;
 static float balance_parking_position_lean;
@@ -59,7 +56,12 @@ static uint32_t balance_parking_settle_ms;
 static uint32_t balance_motion_stall_ms;
 static float balance_motion_damping;
 static uint32_t balance_drive_running, balance_braking, balance_stop_settle_ms, balance_startup_recovery;
-static uint32_t motion_neutral_ms, motion_armed, motion_yaw_braking;
+static uint32_t motion_yaw_braking;
+#if ROBOT_NATIVE_LQR
+static uint32_t motion_quiet_since_ms, motion_quiet_tracking;
+#else
+static uint32_t motion_neutral_ms, motion_armed;
+#endif
 static float motion_turn_applied;
 static uint32_t balance_active, balance_position_locked;
 static float balance_origin;
@@ -107,12 +109,13 @@ void wl_balance_reference_clear(void)
     native_startup_theta_reference=0;
     balance_startup_parking=0;
     balance_startup_rollback_s=0;
+    neutral_post_brake_ms=0U;
+    neutral_reached_stop_band=0U;
+    fast_neutral_brake_blend=0.0f;
 #if BALANCE_WHEEL_DOB_ENABLE
-    wheel_dob[0]=(WheelDobState){0};
-    wheel_dob[1]=(WheelDobState){0};
+    wheel_dob_z_nm[0]=wheel_dob_z_nm[1]=0.0f;
+    g_balance_wheel_dob_side_nm[0]=g_balance_wheel_dob_side_nm[1]=0.0f;
     g_balance_wheel_dob_nm=0.0f;
-    g_balance_wheel_dob_side_nm[0]=0.0f;
-    g_balance_wheel_dob_side_nm[1]=0.0f;
 #endif
     g_balance_parking_integral.correction_m=0;
     g_balance_parking_integral.learning=g_balance_parking_integral.gate_mask=0U;
@@ -176,7 +179,13 @@ void wl_motion_clear(RobotMotionStatus status)
     g_robot_motion.filtered_yaw_rate_rad_s=0;
     g_robot_motion.yaw_integral_nm=0;g_robot_motion.yaw_integral_blocked=0U;
     g_robot_motion.differential_requested_nm=g_robot_motion.differential_applied_nm=0;
-    motion_neutral_ms=motion_armed=motion_yaw_braking=0U;motion_turn_applied=0;
+    g_robot_motion.input_neutral=g_robot_motion.startup_quiet_ms=g_robot_motion.drive_released=0U;
+#if ROBOT_NATIVE_LQR
+    motion_quiet_tracking=0U;
+#else
+    motion_neutral_ms=motion_armed=0U;
+#endif
+    motion_yaw_braking=0U;motion_turn_applied=0;
 }
 
 /* Count neutral during startup. Only BALANCE may change the target. */
@@ -278,24 +287,54 @@ void wl_motion_update(const WheelLegDebug *state)
         remote_leg_update(state,sticks.auxiliary,permission.normal_balance);
     else wl_remote_leg_neutral_ms=0;
     if(next.status!=ROBOT_MOTION_TARGET_READY) { wl_motion_clear(next.status);return; }
-    /* 总开关解锁后，摇杆还须连续回中一段时间，避免带杆启动行驶。 */
-    if(!motion_armed) {
-        unsigned can_arm=fabsf(sticks.forward)<=.05f && fabsf(sticks.yaw)<=.05f;
+    const unsigned neutral=sticks.forward==0.0f && sticks.yaw==0.0f;
+    g_robot_motion.input_neutral=neutral;
 #if ROBOT_NATIVE_LQR
-        /* The robot may roll again after the transition to BALANCE. Require
-         * fresh, quiet wheels throughout the neutral dwell before arming. */
-        if(g_robot_control.startup_enable) can_arm=can_arm && wl_motion_wheels_stopped(state) &&
-            state->period_ms>0U && state->period_ms<=10U;
-#endif
+    if(!g_robot_motion.drive_released) {
+        const unsigned timing_valid=state->period_ms>0U && state->period_ms<=10U;
+        const unsigned wheels_quiet=timing_valid && wl_motion_wheels_stopped(state);
+        /* Keep a completed dwell through small speed excursions. A larger
+         * roll invalidates it, and actual launch still requires quiet wheels. */
+        const unsigned retain_ready=g_robot_motion.neutral_ready && timing_valid &&
+            motion_wheels_within_speed(state,ROBOT_MOTION_ARM_REVOKE_SPEED_M_S);
+        if((!wheels_quiet && !retain_ready) || (!neutral && !g_robot_motion.neutral_ready)) {
+            motion_quiet_tracking=0U;
+            g_robot_motion.startup_quiet_ms=0U;
+            g_robot_motion.neutral_ready=0U;
+        } else if(neutral && wheels_quiet) {
+            if(!motion_quiet_tracking) {
+                motion_quiet_since_ms=state->tick_ms;
+                motion_quiet_tracking=1U;
+            }
+            const uint32_t quiet_ms=state->tick_ms-motion_quiet_since_ms;
+            g_robot_motion.neutral_ready=quiet_ms>=ROBOT_MOTION_NEUTRAL_MS;
+            g_robot_motion.startup_quiet_ms=g_robot_motion.neutral_ready ?
+                ROBOT_MOTION_NEUTRAL_MS : quiet_ms;
+        } else if(!neutral && wheels_quiet && (next.requested_forward_m_s!=0.0f ||
+                  (c.yaw_enable && next.requested_turn_rad_s!=0.0f))) {
+            /* A deflection can open the gate only after a completed centered
+             * dwell and with both wheels still quiet on this control cycle. */
+            g_robot_motion.drive_released=1U;
+        }
+        if(!g_robot_motion.neutral_ready || (!neutral && !g_robot_motion.drive_released)) {
+            g_robot_motion.command=(RobotMotionCommand){.status=ROBOT_MOTION_NOT_READY};
+            return;
+        }
+    }
+#else
+    if(!motion_armed) {
+        const unsigned can_arm=fabsf(sticks.forward)<=.05f && fabsf(sticks.yaw)<=.05f;
         if(can_arm) {
             motion_neutral_ms+=state->period_ms;
             if(motion_neutral_ms>=ROBOT_MOTION_NEUTRAL_MS) motion_armed=1U;
         } else motion_neutral_ms=0U;
         if(!motion_armed) {
-            const RobotMotionCommand zero={.status=ROBOT_MOTION_NOT_READY};
-            g_robot_motion.command=zero;return;
+            g_robot_motion.command=(RobotMotionCommand){.status=ROBOT_MOTION_NOT_READY};
+            return;
         }
     }
+    g_robot_motion.drive_released=motion_armed;
+#endif
     /* Limit commanded yaw using both requested and measured translation.
      * Re-slew from the previous yaw target, never reset the forward ramp. */
     float travel=fmaxf(fabsf(next.requested_forward_m_s),
@@ -411,9 +450,12 @@ static float native_braking_adjustment(const WheelLegDebug *state, const float x
                                        const float reference[6], float wheel_nm)
 {
     const RobotMotionCommand command=g_robot_motion.command;
+    const unsigned post_stop=balance_motion_reference.phase==BALANCE_MOTION_PARKED &&
+        neutral_post_brake_ms &&
+        fabsf(command.requested_forward_m_s)<=BALANCE_MOTION_REFERENCE_EPSILON_M_S;
     if(!wl_robot_control_active || g_robot_control.startup_phase!=ROBOT_STARTUP_BALANCE ||
        !g_balance_motion_reference.enable || command.status!=ROBOT_MOTION_TARGET_READY ||
-       balance_motion_reference.phase!=BALANCE_MOTION_BRAKING ||
+       (balance_motion_reference.phase!=BALANCE_MOTION_BRAKING && !post_stop) ||
        fabsf(command.requested_turn_rad_s)>BALANCE_NATIVE_BRAKE_TURN_GATE_RAD_S ||
        fabsf(command.turn_rad_s)>BALANCE_NATIVE_BRAKE_TURN_GATE_RAD_S)
         return 0.0f;
@@ -437,7 +479,9 @@ static float native_braking_adjustment(const WheelLegDebug *state, const float x
      * A command that already opposes wheel motion is left alone. */
     const float reduction=pose_scale*fminf(damping,
         fminf(BALANCE_NATIVE_BRAKE_DAMPING_MAX_NM,0.5f*fabsf(wheel_nm)));
-    return -copysignf(reduction,wheel_nm);
+    const float fade=post_stop ?
+        fminf(1.0f,(float)neutral_post_brake_ms/BALANCE_NEUTRAL_POST_BRAKE_FADE_MS) : 1.0f;
+    return -copysignf(fade*reduction,wheel_nm);
 }
 
 /* 共同矢状面控制：左右状态取均值，差动腿角误差交给后面的同步控制。
@@ -454,6 +498,7 @@ void wl_balance_update(const WheelLegDebug *state, uint32_t dual_active)
     uint32_t status=0;
     uint32_t motion_braking=0U;
     unsigned neutral_settling=0U;
+    float fast_park_transition=0.0f;
     if(!c.enable || !dual_active) goto publish_native;
     status=2U;
     if(!state->period_ms || state->period_ms>10U) goto publish_native;
@@ -480,6 +525,10 @@ void wl_balance_update(const WheelLegDebug *state, uint32_t dual_active)
      * a true fixed goal: bounding the LQR input must not rewrite that goal.
      * Otherwise position_locked can remain true while the goal follows every
      * uncommanded displacement beyond5cm. */
+    if(!g_balance_motion_reference.enable) {
+        neutral_post_brake_ms=0U;
+        fast_neutral_brake_blend=0.0f;
+    }
     if(g_balance_motion_reference.enable) {
         const RobotMotionCommand command=g_robot_motion.command;
         const unsigned ready=command.status==ROBOT_MOTION_TARGET_READY;
@@ -487,37 +536,41 @@ void wl_balance_update(const WheelLegDebug *state, uint32_t dual_active)
         const unsigned straight_neutral=ready &&
             fabsf(requested)<=BALANCE_MOTION_REFERENCE_EPSILON_M_S &&
             fabsf(command.requested_turn_rad_s)<.02f && fabsf(command.turn_rad_s)<.02f;
-        const unsigned capture=straight_neutral && command.requested_turn_rad_s==0 &&
-            wl_robot_control_active && g_robot_control.startup_phase==ROBOT_STARTUP_BALANCE &&
-            g_robot_motion.neutral_ready && g_balance_servo.enable;
+        const unsigned capture=ready && wl_robot_control_active &&
+            g_robot_control.startup_phase==ROBOT_STARTUP_BALANCE && g_robot_motion.neutral_ready;
+        /* Arm capture on forward release even while yaw is still settling.
+         * A residual turn can delay capture, but must never bypass it. */
+        const unsigned capture_centered=capture && straight_neutral && command.requested_turn_rad_s==0;
         const float applied_pitch=balance_pitch_trim*DEG_TO_RAD-balance_bias_applied_phi;
         const unsigned settled_pose=state->imu_valid &&
             fabsf(state->body_pitch_rad-applied_pitch)<=BALANCE_NEUTRAL_CAPTURE_PITCH_RAD &&
             fabsf(x[5])<=BALANCE_NEUTRAL_CAPTURE_BODY_RATE_RAD_S;
-        float position_relief_m=0;
-        if(capture && settled_pose && motion_wheels_within_speed(state,BALANCE_NEUTRAL_RELIEF_MAX_SPEED_M_S)) {
-            /* Ease the old position target only near rest. Taper by the faster
-             * wheel so a crossing or renewed roll restores position feedback. */
-            float wheel_speed=fmaxf(fabsf(state->wheel_speed_rad_s[0]),
-                                    fabsf(state->wheel_speed_rad_s[1]))*WHEEL_RADIUS_M;
-            float fraction=(BALANCE_NEUTRAL_RELIEF_MAX_SPEED_M_S-wheel_speed)/
-                (BALANCE_NEUTRAL_RELIEF_MAX_SPEED_M_S-BALANCE_MOTION_STOP_SPEED_M_S);
-            position_relief_m=BALANCE_NEUTRAL_POSITION_RELIEF_M*fminf(1.0f,fraction);
+        if(!capture_centered || !g_balance_servo.enable)
+            fast_neutral_brake_blend=0.0f;
+        else if(balance_motion_reference.phase!=BALANCE_MOTION_PARKED) {
+            /* Retain the entry speed through the stop so the ramp cannot
+             * steepen again as the measured speed falls. */
+            const float speed=fmaxf(fabsf(x[3]),fabsf(balance_motion_reference.velocity_m_s));
+            const float weight=(speed-BALANCE_FAST_NEUTRAL_BEGIN_M_S)/
+                (BALANCE_FAST_NEUTRAL_FULL_M_S-BALANCE_FAST_NEUTRAL_BEGIN_M_S);
+            fast_neutral_brake_blend=fmaxf(fast_neutral_brake_blend,fminf(1.0f,weight));
         }
+        const float straight_brake_accel=BALANCE_MOTION_NEUTRAL_BRAKE_ACCELERATION_M_S2+
+            fast_neutral_brake_blend*(BALANCE_FAST_NEUTRAL_BRAKE_ACCEL_M_S2-
+                                     BALANCE_MOTION_NEUTRAL_BRAKE_ACCELERATION_M_S2);
         /* Change the parking point only after a genuine drive-to-neutral stop.
          * A mean speed near zero can hide opposing motion at the two wheels. */
         const BalanceMotionReferenceConfig mc={
             .max_speed_m_s=ROBOT_MOTION_DEFAULT_FORWARD_M_S,
             .acceleration_m_s2=BALANCE_MOTION_ACCELERATION_M_S2,
             .resume_acceleration_m_s2=BALANCE_MOTION_RESUME_ACCELERATION_M_S2,
-            .brake_acceleration_m_s2=straight_neutral ? BALANCE_MOTION_NEUTRAL_BRAKE_ACCELERATION_M_S2 :
+            .brake_acceleration_m_s2=straight_neutral ? straight_brake_accel :
                 BALANCE_MOTION_BRAKE_ACCELERATION_M_S2,
             .stop_speed_m_s=BALANCE_MOTION_STOP_SPEED_M_S,
             .stop_dwell_s=BALANCE_MOTION_STOP_DWELL_S,
             .tracking_window_m=ROBOT_MOTION_TRACK_WINDOW_M,
             .neutral_capture=capture,
-            .neutral_settled=capture && settled_pose && wl_motion_wheels_stopped(state),
-            .neutral_position_relief_m=position_relief_m,
+            .neutral_settled=capture_centered && settled_pose && wl_motion_wheels_stopped(state),
             .neutral_stop_dwell_s=BALANCE_NEUTRAL_CAPTURE_DWELL_S};
         BalanceMotionReferenceOutput mo;
         /* Rejected input clears velocity immediately, as RobotMotion_Update
@@ -538,13 +591,26 @@ void wl_balance_update(const WheelLegDebug *state, uint32_t dual_active)
         velocity=mo.velocity_m_s;balance_origin=mo.goal_m;
         reference[2]=mo.position_reference_m;
         balance_position_locked=mo.position_locked;motion_braking=mo.braking;
-        neutral_settling=mo.neutral_settling;
+        neutral_settling=mo.neutral_settling && capture_centered;
         if(neutral_settling) {
-            /* Do not pull backward toward the stick-release position while
-             * coasting to rest; let velocity damping brake smoothly and lock
-             * the settled position once stopped. */
+            /* Remove the driving position error while velocity feedback brakes.
+             * The governor captures the parking point only after the stop dwell. */
             reference[2]=x[2];
             balance_motion_reference.position_reference_m=x[2];
+        }
+        /* A genuine moving neutral stop may rebound after the goal locks.
+         * Keep the existing pose-gated attenuation through that transition. */
+        if(neutral_settling && (neutral_post_brake_ms || fabsf(x[3])>BALANCE_MOTION_STOP_SPEED_M_S))
+            neutral_post_brake_ms=BALANCE_NEUTRAL_POST_BRAKE_MS;
+        else if(g_robot_control.startup_phase!=ROBOT_STARTUP_BALANCE || !straight_neutral ||
+                balance_motion_reference.phase!=BALANCE_MOTION_PARKED ||
+                neutral_post_brake_ms<=state->period_ms)
+            neutral_post_brake_ms=0U;
+        else neutral_post_brake_ms-=state->period_ms;
+        if(balance_motion_reference.phase==BALANCE_MOTION_PARKED) {
+            if(!neutral_post_brake_ms) fast_neutral_brake_blend=0.0f;
+            fast_park_transition=fast_neutral_brake_blend*(float)neutral_post_brake_ms/
+                BALANCE_NEUTRAL_POST_BRAKE_MS;
         }
         driving=fabsf(velocity)>1e-6f;
         g_balance_motion_reference.phase=balance_motion_reference.phase;
@@ -563,6 +629,10 @@ void wl_balance_update(const WheelLegDebug *state, uint32_t dual_active)
         balance_origin=x[2];balance_position_locked=1U;
     } else balance_position_locked=1U;
     balance_drive_running=driving;
+    if(!neutral_settling || driving)
+        neutral_reached_stop_band=0U;
+    else if(wl_motion_wheels_stopped(state))
+        neutral_reached_stop_band=1U;
     /* Switch the feedback near rest while the capture gate keeps qualifying
      * both wheel speeds and body attitude before it can move the goal. */
     if(!neutral_settling) neutral_damping_quiet_ms=0U;
@@ -601,15 +671,19 @@ void wl_balance_update(const WheelLegDebug *state, uint32_t dual_active)
     uint32_t measured=measured_leg_pitch(state,&actual_tp);
     /* 重力偏置估计依赖 Kt/方向/几何正确，actual_tp 是由 Iq
      * 推算的力矩，不是独立力传感器的测量；静止条件满足也不代表已完成标定。 */
-    if(g_balance_servo.enable && (g_balance_bias.enable || g_balance_parking_integral.enable)) {
-        status=3U;goto publish_native; /* Exactly one owner of steady correction. */
+    /* Coupled K feedback can remain active with a gravity offset. Only
+     * integral correction competes with the bias observer's steady trim. */
+    if((g_balance_servo.enable && g_balance_parking_integral.enable) ||
+       (g_balance_servo.enable && BALANCE_NATIVE_POSITION_INTEGRAL_ENABLE && g_balance_bias.enable)) {
+        status=3U;goto publish_native;
     }
     uint32_t estimator=g_balance_bias.enable==1U || g_balance_bias.shadow_enable==1U;
     uint32_t gates=estimator?1U:0U;
     if(g_robot_control.startup_phase==ROBOT_STARTUP_BALANCE) gates|=2U;
     if(balance_position_locked && fabsf(velocity)<.01f) gates|=4U;
     if(fabsf(state->body_pitch_rad)<.139626340f && fabsf(x[5])<.12f &&
-       fabsf(x[0])<.174532925f && fabsf(x[1])<.15f && fabsf(x[3])<.04f) gates|=8U;
+       fabsf(x[0])<.174532925f && fabsf(x[1])<.15f && fabsf(x[3])<.04f &&
+       wl_motion_wheels_stopped(state)) gates|=8U;
     if(fabsf(state->leg[0].angle-state->leg[1].angle)<.087266463f) gates|=16U;
     if(fabsf(g_dual_hold.feedforward_n-g_dual_hold.feedforward_target_n)<.05f) gates|=32U;
     if(!g_wheel_output.saturated && !g_wheel_output.torque_saturated && !g_joint_output.saturated) gates|=64U;
@@ -822,9 +896,14 @@ void wl_balance_update(const WheelLegDebug *state, uint32_t dual_active)
          * so a small intentional forward speed keeps driving gains. Keep the
          * same physical integral state and blend both full K rows AND Ki;
          * no isolated wheel-speed torque is added. */
-        unsigned neutral=g_robot_motion.command.status==ROBOT_MOTION_TARGET_READY &&
-            g_robot_motion.neutral_ready &&
-            fabsf(g_robot_motion.command.requested_forward_m_s)<=BALANCE_MOTION_REFERENCE_EPSILON_M_S;
+        const unsigned holding_for_first_drive=wl_robot_control_active &&
+            g_robot_control.startup_phase==ROBOT_STARTUP_BALANCE &&
+            g_robot_control.remote_switch_on && !g_robot_motion.drive_released &&
+            g_robot_motion.command.status==ROBOT_MOTION_NOT_READY;
+        const unsigned neutral=holding_for_first_drive ||
+            (g_robot_motion.command.status==ROBOT_MOTION_TARGET_READY &&
+             g_robot_motion.neutral_ready &&
+             fabsf(g_robot_motion.command.requested_forward_m_s)<=BALANCE_MOTION_REFERENCE_EPSILON_M_S);
         float target=(balance_startup_parking || neutral)?1.0f:0.0f;
         const float parking_blend_time=startup_rollback ?
             BALANCE_STARTUP_ROLLBACK_BLEND_S : BALANCE_PARKING_BLEND_S;
@@ -853,19 +932,21 @@ void wl_balance_update(const WheelLegDebug *state, uint32_t dual_active)
             /* Retune the paired x/dx feedback only for armed neutral parking.
              * Keep the fixed goal and both attitude columns as designed. */
             for(unsigned i=4;i<8;++i) parking_gain[i]*=BALANCE_NATIVE_PARKING_TRANSLATION_SCALE;
-            if(balance_motion_reference.phase==BALANCE_MOTION_PARKED || use_parking_damping) {
-                /* On a fast crossing, wheel-speed feedback can sustain the roll.
-                 * Reduce the paired velocity column around the goal. The stop
-                 * band retains its original gains for stationary disturbances. */
-                const float error=fabsf(x[2]-reference[2]);
-                const float near_goal=fmaxf(0.0f,1.0f-error/BALANCE_PARKED_SPEED_TAPER_WINDOW_M);
-                const float moving=(fabsf(x[3])-BALANCE_MOTION_STOP_SPEED_M_S)/
-                    (BALANCE_PARKED_SPEED_TAPER_FULL_M_S-BALANCE_MOTION_STOP_SPEED_M_S);
-                const float rate_scale=1.0f-BALANCE_PARKED_SPEED_TAPER_MAX_REDUCTION*
-                    near_goal*fminf(1.0f,fmaxf(0.0f,moving));
-                parking_gain[6]*=rate_scale;
-                parking_gain[7]*=rate_scale;
-            }
+            const float error=fabsf(x[2]-reference[2]);
+            const float near_goal=fmaxf(0.0f,1.0f-error/BALANCE_PARKED_SPEED_TAPER_WINDOW_M);
+            const float parked_reduction=balance_motion_reference.phase==BALANCE_MOTION_PARKED ||
+                use_parking_damping ? BALANCE_PARKED_SPEED_TAPER_MAX_REDUCTION*near_goal : 0.0f;
+            /* Keep the stronger taper through a fast settle, then blend back
+             * to the exact parked gain while leaving the pitch columns intact. */
+            const float rebound_weight=neutral_reached_stop_band ? 1.0f :
+                (neutral_settling ? fast_neutral_brake_blend : fast_park_transition);
+            const float max_reduction=parked_reduction+rebound_weight*
+                (BALANCE_NEUTRAL_REBOUND_RATE_REDUCTION-parked_reduction);
+            const float moving=(fabsf(x[3])-BALANCE_MOTION_STOP_SPEED_M_S)/
+                (BALANCE_PARKED_SPEED_TAPER_FULL_M_S-BALANCE_MOTION_STOP_SPEED_M_S);
+            const float rate_scale=1.0f-max_reduction*fminf(1.0f,fmaxf(0.0f,moving));
+            parking_gain[6]*=rate_scale;
+            parking_gain[7]*=rate_scale;
         }
         float parking_blend=g_balance_servo.parking_blend;
         for(unsigned i=0;i<12;++i)
@@ -935,41 +1016,33 @@ void wl_balance_update(const WheelLegDebug *state, uint32_t dual_active)
     /* Explicit native swing authority: scale state/I feedback together,
      * preserving the wheel row, radial support and static gravity balance. */
     u[1]=c.leg_scale*u[1]+equilibrium_tp;
-    brake_adjustment=use_parking_damping ? 0.0f : native_braking_adjustment(state,x,reference,u[0]);
+    if(!BALANCE_WHEEL_DOB_ENABLE && !use_parking_damping)
+        brake_adjustment=native_braking_adjustment(state,x,reference,u[0]);
     u[0]+=brake_adjustment;
 #if BALANCE_WHEEL_DOB_ENABLE
     {
-        const float dob_dt=(float)state->period_ms*0.001f;
-        const int enc_dir[2]={WHEEL_LEFT_DIRECTION,WHEEL_RIGHT_DIRECTION};
-        const float g=BALANCE_WHEEL_DOB_BW_RAD_S;
-        if(established && dob_dt>0.0f && isfinite(dob_dt)) {
-            const float alpha=-expm1f(-g*dob_dt);
-            for(unsigned side=0;side<2;++side) {
-                if(state->wheel_valid[side] && isfinite(state->wheel_speed_rad_s[side])) {
-                    const float omega_w=state->wheel_speed_rad_s[side]*(float)enc_dir[side];
-                    const float prev_applied=isfinite(g_wheel_output.applied_per_side_nm[side]) ?
-                        g_wheel_output.applied_per_side_nm[side] : 0.0f;
-                    const float g_j_w=g*BALANCE_WHEEL_DOB_INERTIA_KG_M2*omega_w;
-                    float z_new=wheel_dob[side].z_nm+alpha*((prev_applied+g_j_w)-wheel_dob[side].z_nm);
-                    float d_new=clamp_symmetric(z_new-g_j_w,BALANCE_WHEEL_DOB_LIMIT_NM);
-                    z_new=d_new+g_j_w;
-                    wheel_dob[side].z_nm=z_new;
-                    wheel_dob[side].d_hat_nm=d_new;
-                    wheel_dob[side].prev_applied_nm=prev_applied;
-                    g_balance_wheel_dob_side_nm[side]=BALANCE_WHEEL_DOB_GAIN*d_new;
-                } else {
-                    wheel_dob[side]=(WheelDobState){0};
-                    g_balance_wheel_dob_side_nm[side]=0.0f;
-                }
+        const int direction[2]={WHEEL_LEFT_DIRECTION,WHEEL_RIGHT_DIRECTION};
+        const float bandwidth=BALANCE_WHEEL_DOB_BW_RAD_S;
+        const float alpha=-expm1f(-bandwidth*state->period_ms*0.001f);
+        /* Fade out learned drive torque before a neutral stop crosses zero.
+         * Clearing the observer at zero blend-in gives a fresh ramp at park. */
+        const float dob_weight=neutral_settling ?
+            (g_balance_servo.enable ? 1.0f-g_balance_servo.parking_blend : 0.0f) : 1.0f-fast_park_transition;
+        for(unsigned side=0;side<2;++side) {
+            const float speed=state->wheel_speed_rad_s[side];
+            if(!established || dob_weight<=0.0f || !state->wheel_valid[side] || !isfinite(speed)) {
+                wheel_dob_z_nm[side]=g_balance_wheel_dob_side_nm[side]=0.0f;
+                continue;
             }
-            g_balance_wheel_dob_nm=0.5f*(g_balance_wheel_dob_side_nm[0]+g_balance_wheel_dob_side_nm[1]);
-        } else {
-            wheel_dob[0]=(WheelDobState){0};
-            wheel_dob[1]=(WheelDobState){0};
-            g_balance_wheel_dob_side_nm[0]=0.0f;
-            g_balance_wheel_dob_side_nm[1]=0.0f;
-            g_balance_wheel_dob_nm=0.0f;
+            const float previous=g_wheel_output.applied_per_side_nm[side];
+            const float applied=isfinite(previous) ? previous : 0.0f;
+            const float momentum=bandwidth*BALANCE_WHEEL_DOB_INERTIA_KG_M2*speed*direction[side];
+            float z=wheel_dob_z_nm[side]+alpha*((applied+momentum)-wheel_dob_z_nm[side]);
+            const float disturbance=clamp_symmetric(z-momentum,BALANCE_WHEEL_DOB_LIMIT_NM);
+            wheel_dob_z_nm[side]=disturbance+momentum;
+            g_balance_wheel_dob_side_nm[side]=dob_weight*BALANCE_WHEEL_DOB_GAIN*disturbance;
         }
+        g_balance_wheel_dob_nm=0.5f*(g_balance_wheel_dob_side_nm[0]+g_balance_wheel_dob_side_nm[1]);
     }
 #endif
     /* 姿态未就绪时仍保留完整 T/Tp；就绪标志只控制摇杆行驶指令的放行。

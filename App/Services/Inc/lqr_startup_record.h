@@ -7,6 +7,7 @@
 
 #define LQR_RECORD_MAGIC 0x3152514cU /* LQR1 */
 #define LQR_RECORD_VERSION 6U
+#define LQR_RECORD_STARTUP_IO_BUILD_ID 2026120801U
 #if defined(ROBOT_LEG_VOLTAGE_PROBE) && ROBOT_LEG_VOLTAGE_PROBE && ROBOT_LEG_PD_TEST_SIDE == 0
 #define LQR_RECORD_BUILD_ID 2026100718U /* Isolated left 2V/max2s direction probe. */
 #elif defined(ROBOT_LEG_VOLTAGE_PROBE) && ROBOT_LEG_VOLTAGE_PROBE && ROBOT_LEG_PD_TEST_SIDE == 1
@@ -21,7 +22,11 @@
 #elif ROBOT_CAPTURE_BUILD
 #define LQR_RECORD_BUILD_ID 2026111210U /* Supported1500ms capture;1206 control, failed integral OFF. */
 #elif ROBOT_NATIVE_LQR
+#if MOTOR_FOC_GROUP_CURRENT && !MOTOR_FOC_GROUP_BENCH
+#define LQR_RECORD_BUILD_ID LQR_RECORD_STARTUP_IO_BUILD_ID
+#else
 #define LQR_RECORD_BUILD_ID 2026112112U /* CH4 retains achieved extension through angle-split recovery. */
+#endif
 #else
 #define LQR_RECORD_BUILD_ID 2026110801U /* Historical compensated control. */
 #endif
@@ -33,10 +38,14 @@
 #define LQR_RECORD_PERIOD_MS 5U /* 1.5s at200Hz plus2s stopped tail fits500 rows. */
 #elif defined(ROBOT_LEG_PD_TEST_SIDE) && ROBOT_LEG_PD_TEST_SIDE >= 0
 #define LQR_RECORD_PERIOD_MS 20U /* Preserve isolated diagnostic timing. */
+#elif LQR_RECORD_BUILD_ID == LQR_RECORD_STARTUP_IO_BUILD_ID
+#define LQR_RECORD_PERIOD_MS MOTOR_FOC_TARGET_PERIOD_MS
 #else
 #define LQR_RECORD_PERIOD_MS 40U /* 20s startup capture; stopped tail retains20ms cadence. */
 #endif
 #endif
+#define LQR_RECORD_STARTUP_FAST_MS 600U /* 300 samples at the 2 ms vehicle cadence. */
+#define LQR_RECORD_RUNNING_PERIOD_MS 40U
 #define LQR_RECORD_TAIL_PERIOD_MS 20U /* Keep fall/coasting tail at 50Hz. */
 #define LQR_RECORD_TAIL_MS 2000U /* Observe coasting/fall after outputs stop. */
 #define LQR_RECORD_FLASH_ADDRESS 0x080c0000U
@@ -96,7 +105,9 @@ typedef struct {
     uint32_t support_saturated[2], feedback_detail, feedback_motor_id, feedback_ms;
     uint32_t raw_ch4; /* UINT16_MAX when no usable input. */
     float leg_target_applied_m; /* Effective target; zero after STOP. */
-    uint32_t reserved_v6[6]; /* Pad to whole Flash words. */
+    /* Formerly reserved V6 words; meaningful for the startup-I/O build. */
+    uint32_t stop_source, sbus_ch5_raw, sbus_reject_mask, sbus_frame_count, sbus_age_ms;
+    uint32_t can_stop; /* Low 16 bits FOC reason; high 16 bits node ID. */
 } LqrRecordRow; /* V6: 544 bytes / 17 Flash words; the V5 prefix remains 512 bytes.
                  * Steering torque fields are nominal commands, not measured current.
                  * validity bits16..19 joint,
@@ -118,6 +129,34 @@ typedef struct {
     float fall_pitch_deg;
     uint32_t fall_confirm_ms, tail_ms;
 } LqrRecordDebug;
+#if MYLEGWHEEL_A1_CURRENT && LQR_RECORD_BUILD_ID == LQR_RECORD_STARTUP_IO_BUILD_ID
+#define LQR_PARKING_TRACE_ENABLED 1
+#define LQR_PARKING_TRACE_ROWS 760U
+#define LQR_PARKING_TRACE_PRE_ROWS 64U
+#define LQR_PARKING_TRACE_MAGIC 0x324b5250U /* PRK2: neutral balance trigger */
+enum { LQR_PARKING_WAITING=0, LQR_PARKING_PRE, LQR_PARKING_POST, LQR_PARKING_FROZEN };
+enum { LQR_PARKING_ACTIVE=1U, LQR_PARKING_NEUTRAL=2U, LQR_PARKING_IMU_VALID=4U,
+       LQR_PARKING_LEFT_FAST_VALID=8U, LQR_PARKING_RIGHT_FAST_VALID=16U,
+       LQR_PARKING_BALANCE=32U, LQR_PARKING_DRIVE_READY=64U,
+       LQR_PARKING_DRIVE_RELEASED=128U, LQR_PARKING_STICTION_SHIFT=8U,
+       LQR_PARKING_QUIET_MS_SHIFT=16U };
+
+typedef struct {
+    uint32_t fast_rx_tick_ms, fast_count;
+    float angle_rad, speed_rad_s, requested_iq_a, applied_iq_a, actual_iq_a;
+} LqrParkingWheelSample;
+typedef struct {
+    uint32_t tick_ms, imu_sample_rtos_tick, flags;
+    float pitch_rad, pitch_rate_rad_s, requested_forward_m_s;
+    LqrParkingWheelSample wheel[2]; /* Raw FAST feedback, ID3 then ID7. */
+} LqrParkingTraceRow;
+typedef struct {
+    uint32_t magic, row_bytes, state, pre_count, pre_next, post_count, trigger_tick_ms, generation;
+    LqrParkingTraceRow rows[LQR_PARKING_TRACE_ROWS];
+} LqrParkingTrace;
+extern volatile LqrParkingTrace g_lqr_parking_trace;
+#endif
+
 extern volatile LqrRecordDebug g_lqr_record;
 extern volatile LqrRecordData g_lqr_record_data;
 void LqrStartupRecord_Init(void);
