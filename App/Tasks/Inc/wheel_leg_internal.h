@@ -72,6 +72,9 @@ int wl_balance_parameters_valid(const BalanceDebug *config);
 void wl_balance_update(const WheelLegDebug *state, uint32_t dual_active);
 
 /* Dual-leg support, height & sync controller (wheel_leg_dual_hold.c). */
+extern volatile float g_balance_roll_rad;
+extern volatile float g_balance_roll_rate_rad_s;
+extern volatile float g_balance_roll_force_n;
 int wl_dual_parameters_valid(const DualHoldDebug *config);
 uint32_t wl_dual_hold(const WheelLegDebug *state, uint32_t output_owned);
 

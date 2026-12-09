@@ -44,6 +44,8 @@
 /* IMU mounting: nose-down decreases raw roll; 0=roll, 1=pitch. */
 #define BODY_PITCH_AXIS                          0U
 #define BODY_PITCH_DIRECTION                     (-1.0f)
+#define BODY_ROLL_AXIS                           1U
+#define BODY_ROLL_DIRECTION                      1.0f /* Positive = right side down; verify in read-only mode */
 #define WHEEL_LEFT_DIRECTION                     (-1)
 #define WHEEL_RIGHT_DIRECTION                    1
 #define WHEEL_LEFT_VOLTAGE_DIRECTION             (-1)

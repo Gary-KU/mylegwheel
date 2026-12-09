@@ -22,6 +22,8 @@
 
 static uint32_t last_update, last_control_update;
 static uint8_t initialized, control_initialized;
+volatile float g_balance_roll_rad;
+volatile float g_balance_roll_rate_rad_s;
 volatile WheelLegObservationTiming g_wheel_leg_observation_timing;
 static float position[2], previous_speed[2];
 static uint8_t previous_valid[2];
@@ -265,12 +267,19 @@ static void observe(WheelLegDebug *out, uint32_t control_tick)
      * estimator dt while retaining the separately validated control dt. */
     if (!out->period_ms) ++timing->coincident_control_samples;
     if (IMU_GetSample(&imu) && isfinite(imu.attitude_deg[BODY_PITCH_AXIS]) &&
+        isfinite(imu.attitude_deg[BODY_ROLL_AXIS]) &&
         isfinite(imu.gyro_rad_s[0]) && isfinite(imu.gyro_rad_s[1]) && isfinite(imu.gyro_rad_s[2])) {
         out->imu_valid = 1U;
         out->imu_sample_rtos_tick = imu.tick;
         out->body_pitch_rad = BODY_PITCH_DIRECTION * imu.attitude_deg[BODY_PITCH_AXIS] * DEG_TO_RAD;
+        g_balance_roll_rad = BODY_ROLL_DIRECTION * imu.attitude_deg[BODY_ROLL_AXIS] * DEG_TO_RAD;
+        g_balance_roll_rate_rad_s = BODY_ROLL_DIRECTION * imu.gyro_rad_s[BODY_ROLL_AXIS];
         for (unsigned axis = 0U; axis < 3U; ++axis) out->gyro_rad_s[axis] = imu.gyro_rad_s[axis];
-    } else feedback_error(out, WHEEL_LEG_FEEDBACK_IMU, 0U, 0U);
+    } else {
+        g_balance_roll_rad = 0.0f;
+        g_balance_roll_rate_rad_s = 0.0f;
+        feedback_error(out, WHEEL_LEG_FEEDBACK_IMU, 0U, 0U);
+    }
 
     uint32_t feedback_now=feedback(joint, wheel);
     for (unsigned i = 0U; i < 4U; ++i) {

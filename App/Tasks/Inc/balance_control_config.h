@@ -164,6 +164,16 @@
 #define BALANCE_WHEEL_DOB_LIMIT_NM               0.015f
 #define BALANCE_WHEEL_DOB_GAIN                   0.85f
 
+/* Critically-damped differential axial-force Roll PD loop (zero oscillation). */
+#ifndef BALANCE_ROLL_ENABLE
+#define BALANCE_ROLL_ENABLE                      0U
+#endif
+#define BALANCE_ROLL_KP_N_PER_RAD                18.0f
+#define BALANCE_ROLL_KD_N_S_PER_RAD              2.8f
+#define BALANCE_ROLL_DEADBAND_RAD                0.008f
+#define BALANCE_ROLL_RATE_FILTER_S               0.015f
+#define BALANCE_ROLL_FORCE_LIMIT_N               4.5f
+
 /* 5. Yaw PI & driving damping / lean adaptation. */
 #define ROBOT_MOTION_DEFAULT_YAW_ENABLE          1U
 #define ROBOT_MOTION_YAW_FEEDBACK_DIRECTION      (-1)
