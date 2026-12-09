@@ -47,6 +47,8 @@ volatile float g_balance_wheel_dob_side_nm[2];
 #endif
 static unsigned neutral_damping_quiet_ms, neutral_post_brake_ms;
 static unsigned neutral_reached_stop_band;
+static unsigned neutral_anchor_locked, neutral_coast_ms;
+static float neutral_anchor_m;
 static int neutral_stop_direction;
 static float fast_neutral_brake_blend;
 #endif
@@ -112,6 +114,9 @@ void wl_balance_reference_clear(void)
     balance_startup_rollback_s=0;
     neutral_post_brake_ms=0U;
     neutral_reached_stop_band=0U;
+    neutral_anchor_locked=0U;
+    neutral_coast_ms=0U;
+    neutral_anchor_m=0.0f;
     neutral_stop_direction=0;
     fast_neutral_brake_blend=0.0f;
 #if BALANCE_WHEEL_DOB_ENABLE
@@ -634,10 +639,30 @@ void wl_balance_update(const WheelLegDebug *state, uint32_t dual_active)
         neutral_settling=mo.neutral_settling && capture_centered;
         if(!mo.neutral_settling) neutral_stop_direction=0;
         if(neutral_settling) {
-            /* Remove the driving position error while velocity feedback brakes.
-             * The governor captures the parking point only after the stop dwell. */
-            reference[2]=x[2];
-            balance_motion_reference.position_reference_m=x[2];
+            /* Remove the driving position error only while still coasting fast
+             * in the entry direction. Once speed drops near rest, crosses zero,
+             * or coasting times out, anchor reference[2] immediately so a small
+             * pitch/COM bias cannot cause an open-loop runaway in phase=2. */
+            const unsigned still_coasting=!neutral_anchor_locked &&
+                neutral_stop_direction!=0 &&
+                (float)neutral_stop_direction*x[3]>BALANCE_NEUTRAL_ANCHOR_SPEED_M_S &&
+                neutral_coast_ms<BALANCE_NEUTRAL_COAST_TIMEOUT_MS;
+            if(still_coasting) {
+                neutral_coast_ms+=state->period_ms;
+                reference[2]=x[2];
+                balance_motion_reference.position_reference_m=x[2];
+            } else {
+                if(!neutral_anchor_locked) {
+                    neutral_anchor_locked=1U;
+                    neutral_anchor_m=x[2];
+                }
+                reference[2]=neutral_anchor_m;
+                balance_motion_reference.position_reference_m=neutral_anchor_m;
+            }
+        } else {
+            neutral_anchor_locked=0U;
+            neutral_coast_ms=0U;
+            neutral_anchor_m=0.0f;
         }
         /* A genuine moving neutral stop may rebound after the goal locks.
          * Keep the existing pose-gated attenuation through that transition. */
@@ -1067,10 +1092,11 @@ void wl_balance_update(const WheelLegDebug *state, uint32_t dual_active)
         const int direction[2]={WHEEL_LEFT_DIRECTION,WHEEL_RIGHT_DIRECTION};
         const float bandwidth=BALANCE_WHEEL_DOB_BW_RAD_S;
         const float alpha=-expm1f(-bandwidth*state->period_ms*0.001f);
-        /* Fade out learned drive torque before a neutral stop crosses zero.
-         * Clearing the observer at zero blend-in gives a fresh ramp at park. */
-        const float dob_weight=neutral_settling ?
-            (g_balance_servo.enable ? 1.0f-g_balance_servo.parking_blend : 0.0f) : 1.0f-fast_park_transition;
+        /* Fade out learned drive torque while coasting down, then restore DOB
+         * immediately once the neutral stop anchor locks at low speed. */
+        const float dob_weight=(neutral_settling && !neutral_anchor_locked) ?
+            (g_balance_servo.enable ? 1.0f-g_balance_servo.parking_blend : 0.0f) :
+            (neutral_anchor_locked ? 1.0f : 1.0f-fast_park_transition);
         for(unsigned side=0;side<2;++side) {
             const float speed=state->wheel_speed_rad_s[side];
             if(!established || dob_weight<=0.0f || !state->wheel_valid[side] || !isfinite(speed)) {
